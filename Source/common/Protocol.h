@@ -223,7 +223,7 @@ constexpr bool NativeReturnsStatus(Api api)
 
 enum class EventKind : uint32_t
 {
-    Enter = 1, Leave, Child, Diagnostic, ApiMetadata, ApiLayout, ModuleLoad, ModuleUnload, AsyncCompletion
+    Enter = 1, Leave, Child, Diagnostic, ApiMetadata, ApiLayout, ModuleLoad, ModuleUnload, AsyncCompletion, Completed
 };
 struct DynamicApiMetadata
 {

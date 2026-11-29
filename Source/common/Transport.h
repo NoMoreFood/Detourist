@@ -10,13 +10,17 @@ struct RecordView
 {
     const Event& event;
     std::span<const std::byte> payload;
+    int64_t entryTimestamp = 0;
+    uint32_t inputBytes = 0;
 };
 
 struct Record
 {
     Event event{};
     std::vector<std::byte> payload;
-    operator RecordView() const { return {event, payload}; }
+    int64_t entryTimestamp = 0;
+    uint32_t inputBytes = 0;
+    operator RecordView() const { return {event, payload, entryTimestamp, inputBytes}; }
 };
 
 class Transport

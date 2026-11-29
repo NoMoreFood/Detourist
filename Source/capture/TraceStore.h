@@ -5,6 +5,8 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <future>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -16,7 +18,7 @@
 namespace Detourist
 {
 constexpr int TraceApplicationId = 0x44545252;
-constexpr int TraceSchemaVersion = 11;
+constexpr int TraceSchemaVersion = 13;
 // Query work carries its cancellation and deadline across every SQLite connection on its worker.
 struct QueryWork
 {
@@ -199,6 +201,7 @@ public:
         uint64_t epoch = 0, bool loaded = true, const ModuleIdentity& identity = {});
     void Add(int64_t target, const RecordView& record);
     void Flush();
+    void Finish();
     bool HasDefinition(int64_t target, Api api) const;
     bool HasUnfinishedCalls(int64_t target);
     void Diagnostic(int64_t target, const std::wstring& message);
@@ -220,12 +223,45 @@ private:
             return static_cast<size_t>(key.id ^ (static_cast<uint64_t>(key.target) << 48));
         }
     };
+    struct SnapshotBuffer
+    {
+        std::string_view header, data;
+        uint64_t hash = 0;
+        auto Key() const { return std::tuple{data.size(), hash, data, header}; }
+    };
+    static bool NextBuffer(std::string_view& remaining, SnapshotBuffer& buffer);
+    static void PackReturn(sqlite3_context* context, int count, sqlite3_value** values);
     void Execute(const char* sql);
     void Begin();
     void WriteEntry(int64_t target, const RecordView& entry, const RecordView* leaving = nullptr);
+    bool BindInputBlocks(std::span<const std::byte> input);
+    sqlite3_int64 InputBlockId(const std::byte* data);
+    void FlushInputBlocks();
     sqlite3* database_ = nullptr;
+    sqlite3* checkpointDatabase_ = nullptr;
+    std::future<void> checkpoint_;
+    int walFrames_ = 0, lastCheckpointFrame_ = 0;
     sqlite3_stmt* enter_ = nullptr;
     sqlite3_stmt* leave_ = nullptr;
+    sqlite3_stmt* insertBlock_ = nullptr;
+    sqlite3_stmt* insertApi_ = nullptr;
+    sqlite3_stmt* insertThread_ = nullptr;
+    sqlite3_stmt* updateTotals_ = nullptr;
+    std::vector<SnapshotBuffer> packBuffers_;
+    std::vector<std::pair<int, int>> packRanges_;
+    std::string packedReturn_;
+    static constexpr size_t InputBlockBytes = 64;
+    static constexpr sqlite3_int64 BlocksPerPage = 8192 / InputBlockBytes;
+    struct InputBlock
+    {
+        uint64_t hash = 0;
+        sqlite3_int64 id = 0;
+        std::array<std::byte, InputBlockBytes> bytes{};
+    };
+    using InputBlockGroup = std::array<InputBlock, 32>;
+    std::vector<std::unique_ptr<InputBlockGroup>> inputBlocks_;
+    std::string inputParts_, inputLiterals_, blockPage_;
+    sqlite3_int64 blockPageId_ = 0;
     uint32_t pending_ = 0;
     uint64_t count_ = 0;
     size_t cachedBytes_ = 0;
@@ -244,6 +280,7 @@ private:
     std::unordered_set<uint64_t> threads_;
     std::unordered_map<uint64_t, uint32_t> argumentCounts_;
     std::unordered_map<int64_t, std::array<uint32_t, 11>> coverage_;
+    bool multiTargetIndexed_ = false;
 };
 std::wstring DescribeCall(const CallRow& call, int64_t frequency);
 
@@ -297,7 +334,9 @@ void ResolveCaller(const std::vector<ModuleRow>& modules, CallRow& call);
 bool ApplicationModule(const std::string& path);
 const ModuleRow* CallerModule(const std::vector<ModuleRow>& modules, int64_t target,
     uint64_t caller, uint64_t epoch);
-std::string CallSelect(bool payload, bool summary, bool threadDelta, const std::string& marks = "0");
+bool HasProcessIndex(sqlite3* raw);
+std::string CallSelect(bool payload, bool summary, bool threadDelta, bool processIndexed = true,
+    const std::string& marks = "0");
 CallRow ReadCall(sqlite3* raw, sqlite3_stmt* calls, bool payload);
 
 enum class ViewOrder { Oldest, Newest, Slowest };
@@ -428,7 +467,7 @@ private:
     std::string ScanSql(const std::string& range) const;
     static Key ColumnKey(sqlite3_stmt* statement, int first = 0);
     void BindKey(sqlite3_stmt* statement, int first, const Key& key) const;
-    void Append(const Key& key, int64_t row);
+    void Append(sqlite3_stmt* call);
     void Thin();
     bool Scan(uint32_t budgetMilliseconds);
     bool Extend(bool includeNew);
@@ -452,6 +491,7 @@ private:
     int64_t dataVersion_ = -1;
     bool moduleFilter_ = false;
     std::unordered_map<uint64_t, Totals> totals_;
+    std::vector<uint32_t> summaryOrder_;
     int64_t summaryRow_ = 0;
     int64_t summaryBound_ = 0;
     uint64_t summaryRevision_ = 0;

@@ -1053,6 +1053,18 @@ def check_nested_views(collector_path, target_path):
                 marked.update(collector.call('view', view=marked['view'], includeMetadata=False))
                 assert [(row['id'], row['marks']) for row in collector.rows(marked)] == [
                     (1, 1), (2, 1), (3, 0), (4, 0)]
+
+                # One target's API label can reverse both positive and negative shared-name matches.
+                connection.execute("INSERT INTO targets VALUES(2,124,'peer.exe',0,0,'Exited',8)")
+                connection.execute("INSERT INTO apis SELECT 2,id,module,'ScopedWrite',parameters,argument_count,"
+                    "category FROM apis WHERE target=0 AND id=?", (api['id'],))
+                connection.execute("INSERT INTO calls(target,id,tid,api,started,ended,arguments) "
+                    "VALUES(2,5,1,?,300,301,zeroblob(?))", (api['id'], api['argumentCount'] * 8))
+                connection.execute("UPDATE session SET total_calls=5")
+                connection.commit()
+                marked.update(collector.call('view', view=marked['view'], includeMetadata=False))
+                collector.call('mark', view=marked['view'], filters=['WriteFile', '-WriteFile', 'ScopedWrite'])
+                assert [(row['target'], row['marks']) for row in collector.rows(marked)] == [(1, 1)] * 4 + [(2, 6)]
     print('Nested views: live and saved boundaries, both orders, exclusions, children and marks passed.')
 
 

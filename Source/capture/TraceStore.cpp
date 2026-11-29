@@ -2,7 +2,9 @@
 #include "RpcCapture.h"
 #include "ApiCatalog.h"
 #include <algorithm>
+#include <charconv>
 #include <cstring>
+#include <format>
 #include <iomanip>
 #include <memory>
 #include <sstream>
@@ -12,6 +14,8 @@ namespace Detourist
 {
 constexpr int TraceWriteBusyTimeoutMs = 1000;
 constexpr int TraceReadBusyTimeoutMs = 250;
+constexpr int CheckpointIntervalPages = 512;
+constexpr int ForegroundCheckpointPages = 4096;
 constexpr size_t MaxCachedEntryBytes = 8 * 1024 * 1024;
 constexpr size_t MaxCachedEntries = 4096;
 constexpr size_t MaxPendingTransactionOps = 16384;
@@ -25,6 +29,139 @@ thread_local QueryWork* QueryWork::current = nullptr;
 void SqlCheck(int status, sqlite3* database)
 {
     if (status != SQLITE_OK && status != SQLITE_DONE) throw std::runtime_error(sqlite3_errmsg(database));
+}
+
+static uint64_t HashSnapshotBytes(std::string_view bytes)
+{
+    uint64_t hash = Fnv1aOffsetBasis64;
+    size_t index = 0;
+    for (; index + sizeof(uint64_t) <= bytes.size(); index += sizeof(uint64_t))
+    {
+        uint64_t word = 0;
+        memcpy(&word, bytes.data() + index, sizeof(word));
+        hash = (hash ^ word) * Fnv1aPrime64;
+    }
+    for (; index < bytes.size(); ++index)
+        hash = (hash ^ static_cast<uint8_t>(bytes[index])) * Fnv1aPrime64;
+    return hash;
+}
+
+bool TraceStore::NextBuffer(std::string_view& remaining, SnapshotBuffer& buffer)
+{
+    Value header;
+    if (remaining.size() < sizeof(header)) return false;
+    memcpy(&header, remaining.data(), sizeof(header));
+    if (header.capturedBytes > remaining.size() - sizeof(header)) return false;
+    auto data = remaining.substr(sizeof(header), header.capturedBytes);
+    buffer = {remaining.substr(0, sizeof(header)), data, HashSnapshotBytes(data)};
+    remaining.remove_prefix(sizeof(header) + header.capturedBytes);
+    return true;
+}
+
+template<class T> static void AppendNumber(std::string& text, T value)
+{
+    char digits[24];
+    text.append(digits, std::to_chars(digits, std::end(digits), value).ptr);
+}
+
+static void AppendRange(std::string& text, sqlite3_int64 start, size_t length)
+{
+    text += '[';
+    AppendNumber(text, start);
+    text += ',';
+    AppendNumber(text, length);
+    text += "],";
+}
+
+void TraceStore::PackReturn(sqlite3_context* context, int, sqlite3_value** values)
+{
+    // Keep the original SQLite value for absent, malformed or incompressible snapshots.
+    sqlite3_result_value(context, values[1]);
+    const auto outputSize = sqlite3_value_bytes(values[1]);
+    const auto inputSize = sqlite3_value_bytes(values[0]);
+    if (!outputSize || !inputSize) return;
+    const auto* before = static_cast<const char*>(sqlite3_value_blob(values[0]));
+    const auto* after = static_cast<const char*>(sqlite3_value_blob(values[1]));
+    if (!before || !after) { sqlite3_result_error_nomem(context); return; }
+    const std::string_view input(before, inputSize), output(after, outputSize);
+    if (input == output)
+    {
+        sqlite3_result_zeroblob(context, 0);
+        return;
+    }
+
+    try
+    {
+        auto* store = static_cast<TraceStore*>(sqlite3_user_data(context));
+        std::vector<SnapshotBuffer> localBuffers;
+        std::vector<std::pair<int, int>> localRanges;
+        std::string localPacked;
+        auto& buffers = store ? store->packBuffers_ : localBuffers;
+        auto& ranges = store ? store->packRanges_ : localRanges;
+        auto& packed = store ? store->packedReturn_ : localPacked;
+        buffers.clear();
+        ranges.clear();
+
+        // Hash and size narrow candidate matches before comparing full byte slices.
+        SnapshotBuffer buffer{};
+        for (auto remaining = input; !remaining.empty();)
+        {
+            if (!NextBuffer(remaining, buffer)) return;
+            buffers.push_back(buffer);
+        }
+        std::ranges::sort(buffers, {}, &SnapshotBuffer::Key);
+
+        // Positive offsets refer to entry bytes. Keep literal return ranges in their original order.
+        auto literal = after;
+        int literalBytes = 0;
+        auto appendLiteral = [&](const char* end)
+        {
+            if (literal == end) return;
+            auto length = static_cast<int>(end - literal);
+            ranges.emplace_back(-1 - static_cast<int>(literal - after), length);
+            literalBytes += length;
+        };
+        for (auto remaining = output; !remaining.empty();)
+        {
+            if (!NextBuffer(remaining, buffer)) return;
+            auto found = std::ranges::lower_bound(buffers, buffer.Key(), {}, &SnapshotBuffer::Key);
+            if (found == buffers.end() || found->hash != buffer.hash || found->data != buffer.data)
+            {
+                if (found == buffers.begin()) continue;
+                --found;
+                if (found->hash != buffer.hash || found->data != buffer.data) continue;
+            }
+            const auto headerBytes = found->header == buffer.header ? sizeof(Value) : 0;
+            auto length = static_cast<int>(headerBytes + buffer.data.size());
+            if (!length) continue;
+            appendLiteral(buffer.data.data() - headerBytes);
+            auto offset = 1 + static_cast<int>(found->data.data() - headerBytes - before);
+            if (!ranges.empty() && ranges.back().first > 0 && ranges.back().first + ranges.back().second == offset)
+                ranges.back().second += length;
+            else ranges.emplace_back(offset, length);
+            literal = buffer.data.data() + buffer.data.size();
+        }
+        if (ranges.empty()) return;
+        appendLiteral(after + outputSize);
+
+        // A NUL terminates the JSON ranges. Negative SQLite offsets address literal bytes from the end of the blob.
+        packed.assign(1, '[');
+        int tail = -literalBytes;
+        for (auto [offset, length] : ranges)
+        {
+            AppendRange(packed, offset > 0 ? offset : tail, length);
+            if (offset < 0) tail += length;
+        }
+        packed.back() = ']';
+        packed += '\0';
+        if (packed.size() + literalBytes >= output.size()) return;
+        packed.reserve(packed.size() + literalBytes);
+        for (auto [offset, length] : ranges)
+            if (offset < 0) packed.append(after + (-1 - offset), length);
+        sqlite3_result_blob64(context, packed.data(), packed.size(), SQLITE_TRANSIENT);
+    }
+    catch (const std::bad_alloc&) { sqlite3_result_error_nomem(context); }
+    catch (const std::length_error&) { sqlite3_result_error_toobig(context); }
 }
 
 TraceStore::TraceStore(const std::wstring& path)
@@ -51,10 +188,16 @@ TraceStore::TraceStore(const std::wstring& path)
     try
     {
         sqlite3_busy_timeout(database_, TraceWriteBusyTimeoutMs);
-        auto schema = std::string(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-8192;"
-            "PRAGMA wal_autocheckpoint=8192;"
-            "PRAGMA application_id=") + std::to_string(TraceApplicationId) +
+        SqlCheck(sqlite3_create_function_v2(database_, "pack_return", 2,
+            SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_DIRECTONLY, this, PackReturn, nullptr, nullptr, nullptr),
+            database_);
+
+        // Grow the trace to each checkpoint's final extent before copying its pages on Windows.
+        int pageBytes = 8192;
+        SqlCheck(sqlite3_file_control(database_, "main", SQLITE_FCNTL_CHUNK_SIZE, &pageBytes), database_);
+        auto schema = "PRAGMA page_size=" + std::to_string(pageBytes) +
+            "; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY;"
+            "PRAGMA application_id=" + std::to_string(TraceApplicationId) +
             "; PRAGMA user_version=" + std::to_string(TraceSchemaVersion) + ";"
             "CREATE TABLE session(frequency INTEGER, start_clock INTEGER, start_utc INTEGER, total_calls INTEGER);"
             "CREATE TABLE apis(target INTEGER, id INTEGER, module TEXT, name TEXT, parameters TEXT,"
@@ -67,18 +210,18 @@ TraceStore::TraceStore(const std::wstring& path)
             " installed_win32 INTEGER DEFAULT 0, available_win32 INTEGER DEFAULT 0, installed_com INTEGER DEFAULT 0,"
             " managed_state INTEGER DEFAULT 0, managed_apis INTEGER DEFAULT 0, module_error INTEGER DEFAULT 0,"
             " instruction_state INTEGER DEFAULT 0, installed_exports INTEGER DEFAULT 0);"
-            "CREATE TABLE calls(target INTEGER NOT NULL, id INTEGER NOT NULL, tid INTEGER, api INTEGER,"
+            "CREATE TABLE call_records(target INTEGER NOT NULL, id INTEGER NOT NULL, tid INTEGER, api INTEGER,"
             " started INTEGER,"
             " ended INTEGER, parent INTEGER, depth INTEGER, caller INTEGER, arguments BLOB, result INTEGER,"
             " error INTEGER, flags INTEGER, input BLOB, output BLOB, module_epoch INTEGER NOT NULL DEFAULT 0,"
-            " adjusted_duration INTEGER,"
+            " adjusted_duration INTEGER, output_length INTEGER, input_parts TEXT,"
             " PRIMARY KEY(target,id));"
-            "CREATE INDEX calls_time ON calls(started,target,id,api);"
-            "CREATE INDEX calls_process ON calls(target,started,id,api);"
-            "CREATE INDEX calls_thread ON calls(target,tid,started,id,api);"
-            "CREATE INDEX calls_failed ON calls(started,target,id,api) WHERE (flags & " +
+            "CREATE TABLE input_blocks(id INTEGER PRIMARY KEY,data BLOB NOT NULL);"
+            "CREATE INDEX calls_time ON call_records(started,target,id,api);"
+            "CREATE INDEX calls_thread ON call_records(target,tid,started,id,api);"
+            "CREATE INDEX calls_failed ON call_records(started,target,id,api) WHERE (flags & " +
             std::to_string(Failed) + ") != 0;"
-            "CREATE INDEX calls_pending ON calls(target,id) WHERE (ended IS NULL OR (flags & " +
+            "CREATE INDEX calls_pending ON call_records(target,id) WHERE (ended IS NULL OR (flags & " +
             std::to_string(AsyncPending) + ")!=0) AND (flags & " + std::to_string(Continuation) + ")=0;"
             "CREATE TABLE async_completions(target INTEGER,id INTEGER,observed INTEGER,control INTEGER,"
             " observer INTEGER,tid INTEGER,transferred INTEGER,status INTEGER,domain INTEGER,source INTEGER,"
@@ -89,6 +232,56 @@ TraceStore::TraceStore(const std::wstring& path)
             " PRIMARY KEY(target,base,epoch)) WITHOUT ROWID;"
             "CREATE TABLE diagnostics(target INTEGER, timestamp INTEGER, message TEXT);";
         Execute(schema.c_str());
+
+        // Expose the original entry and return blobs to ordinary SQLite readers, including binary and empty values.
+        Execute(std::format(R"sql(
+            CREATE VIEW call_inputs AS
+            SELECT r.rowid AS rowid,r.*,
+                CASE WHEN input_parts IS NULL THEN input ELSE
+                    (SELECT CAST(group_concat(CASE
+                        WHEN p.atom IS NULL AND (p.value->>0)=0 THEN zeroblob(p.value->>1)
+                        WHEN p.atom IS NULL AND (p.value->>0)<0 THEN substr(r.input,-(p.value->>0),p.value->>1)
+                        ELSE (SELECT substr(data,1+(coalesce(p.atom,p.value->>0)-1)%{0}*{1},
+                                 CASE WHEN p.atom IS NULL THEN p.value->>1 ELSE {1} END)
+                              FROM input_blocks WHERE id=(coalesce(p.atom,p.value->>0)-1)/{0}) END,'' ORDER BY p.key)
+                        AS BLOB)
+                     FROM json_each(r.input_parts) p)
+                END AS entry
+            FROM call_records r;
+
+            CREATE VIEW calls AS
+            SELECT target,id,tid,api,started,ended,parent,depth,caller,arguments,result,error,flags,entry AS input,
+                CASE WHEN output_length IS NULL OR length(output)=output_length THEN output
+                     WHEN length(output)=0 THEN entry
+                     ELSE (WITH original(data) AS MATERIALIZED (SELECT r.entry)
+                           SELECT CAST(group_concat(substr(CASE WHEN (p.value->>0)>0 THEN original.data ELSE r.output
+                               END,p.value->>0,p.value->>1),'' ORDER BY p.key) AS BLOB)
+                           FROM original,json_each(CAST(substr(r.output,1,instr(r.output,x'00')-1) AS TEXT)) p)
+                END AS output,module_epoch,adjusted_duration,rowid AS rowid
+            FROM call_inputs r;
+
+            CREATE TRIGGER calls_insert INSTEAD OF INSERT ON calls BEGIN
+                INSERT INTO call_records(rowid,target,id,tid,api,started,ended,parent,depth,caller,arguments,result,
+                    error,flags,input,output,module_epoch,adjusted_duration)
+                VALUES(NEW.rowid,NEW.target,NEW.id,NEW.tid,NEW.api,NEW.started,NEW.ended,NEW.parent,NEW.depth,
+                    NEW.caller,NEW.arguments,NEW.result,NEW.error,NEW.flags,NEW.input,NEW.output,
+                    coalesce(NEW.module_epoch,0),NEW.adjusted_duration);
+            END;
+            CREATE TRIGGER calls_update INSTEAD OF UPDATE ON calls BEGIN
+                UPDATE call_records SET rowid=NEW.rowid,target=NEW.target,id=NEW.id,tid=NEW.tid,api=NEW.api,
+                    started=NEW.started,ended=NEW.ended,parent=NEW.parent,depth=NEW.depth,caller=NEW.caller,
+                    arguments=NEW.arguments,result=NEW.result,error=NEW.error,flags=NEW.flags,
+                    input=CASE WHEN NEW.input IS OLD.input THEN input ELSE NEW.input END,
+                    input_parts=CASE WHEN NEW.input IS OLD.input THEN input_parts END,
+                    output=CASE WHEN NEW.input IS OLD.input AND NEW.output IS OLD.output
+                        THEN output ELSE NEW.output END,
+                    output_length=CASE WHEN NEW.input IS OLD.input AND NEW.output IS OLD.output THEN output_length END,
+                    module_epoch=NEW.module_epoch,adjusted_duration=NEW.adjusted_duration WHERE rowid=OLD.rowid;
+            END;
+            CREATE TRIGGER calls_delete INSTEAD OF DELETE ON calls BEGIN
+                DELETE FROM call_records WHERE rowid=OLD.rowid;
+            END;
+        )sql", BlocksPerPage, InputBlockBytes).c_str());
         LARGE_INTEGER frequency;
         QueryPerformanceFrequency(&frequency);
         FILETIME utc;
@@ -111,19 +304,63 @@ TraceStore::TraceStore(const std::wstring& path)
             sqlite3_reset(api.value);
         }
         Execute("COMMIT");
-        SqlCheck(sqlite3_prepare_v2(database_, "INSERT INTO calls(target,id,tid,api,started,parent,depth,caller,"
-            "arguments,flags,input,ended,result,error,output,module_epoch,adjusted_duration) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        SqlCheck(sqlite3_prepare_v2(database_, "INSERT INTO input_blocks(id,data) VALUES(?,?)",
+            -1, &insertBlock_, nullptr), database_);
+        SqlCheck(sqlite3_prepare_v2(database_, "INSERT OR IGNORE INTO apis VALUES(?,?,?,?,?,?,?)",
+            -1, &insertApi_, nullptr), database_);
+        SqlCheck(sqlite3_prepare_v2(database_, "INSERT OR IGNORE INTO threads VALUES(?,?)",
+            -1, &insertThread_, nullptr), database_);
+        SqlCheck(sqlite3_prepare_v2(database_, "UPDATE session SET total_calls=?",
+            -1, &updateTotals_, nullptr), database_);
+        sqlite3_rollback_hook(database_, [](void* context)
+        {
+            auto& store = *static_cast<TraceStore*>(context);
+            for (auto& group : store.inputBlocks_)
+            {
+                if (!group) continue;
+                for (auto& block : *group) block.id = 0;
+            }
+            store.blockPage_.clear();
+            ++store.blockPageId_;
+        }, this);
+        SqlCheck(sqlite3_prepare_v2(database_, "INSERT INTO call_records(target,id,tid,api,started,parent,depth,caller,"
+            "arguments,flags,input,ended,result,error,output,module_epoch,adjusted_duration,output_length,input_parts) "
+            "VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,coalesce(?18,?11),?12,?13,?14,"
+            "CASE WHEN length(?11)>0 AND length(?15)>0 THEN pack_return(?11,?15) ELSE ?15 END,"
+            "?16,?17,length(?15),?19)",
             -1, &enter_, nullptr), database_);
-        auto leaveSql = std::string("UPDATE calls SET ended=?1, result=?2, error=?3,"
+        auto leaveSql = std::string("UPDATE call_records SET ended=?1, result=?2, error=?3,"
             " flags=CASE WHEN (flags & ") + std::to_string(AsyncCompleted) + ")!=0 THEN (?4 & ~" +
             std::to_string(AsyncLeaveClearMask) + ")|(flags & " + std::to_string(AsyncLeaveKeepMask) +
             ") ELSE ?4 END, output=CASE WHEN (flags & " + std::to_string(AsyncCompleted) +
-            ")!=0 THEN output ELSE ?5 END, adjusted_duration=?8 WHERE target=?6 AND id=?7";
+            ")!=0 THEN output WHEN length(?5)>0 THEN "
+            "pack_return((SELECT entry FROM call_inputs WHERE rowid=call_records.rowid),?5) ELSE ?5 END,"
+            " output_length=CASE WHEN (flags & " +
+            std::to_string(AsyncCompleted) + ")!=0 THEN output_length ELSE length(?5) END,"
+            " adjusted_duration=?8 WHERE target=?6 AND id=?7";
         SqlCheck(sqlite3_prepare_v2(database_, leaveSql.c_str(), -1, &leave_, nullptr), database_);
+
+        // A second connection can copy committed WAL pages while the writer accepts the next batch.
+        result = sqlite3_open_v2(name.c_str(), &checkpointDatabase_, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOMUTEX,
+            nullptr);
+        SqlCheck(result, checkpointDatabase_);
+        SqlCheck(sqlite3_file_control(checkpointDatabase_, "main", SQLITE_FCNTL_CHUNK_SIZE, &pageBytes),
+            checkpointDatabase_);
+        SqlCheck(sqlite3_exec(checkpointDatabase_, "PRAGMA synchronous=NORMAL; SELECT 1 FROM sqlite_schema LIMIT 1",
+            nullptr, nullptr, nullptr), checkpointDatabase_);
+        sqlite3_wal_hook(database_, [](void* context, sqlite3*, const char*, int frames)
+        {
+            *static_cast<int*>(context) = frames;
+            return SQLITE_OK;
+        }, &walFrames_);
     }
     catch (...)
     {
+        sqlite3_close(checkpointDatabase_);
+        sqlite3_finalize(insertBlock_);
+        sqlite3_finalize(insertApi_);
+        sqlite3_finalize(insertThread_);
+        sqlite3_finalize(updateTotals_);
         sqlite3_finalize(enter_);
         sqlite3_finalize(leave_);
         sqlite3_close(database_);
@@ -133,6 +370,12 @@ TraceStore::TraceStore(const std::wstring& path)
 
 TraceStore::~TraceStore()
 {
+    if (checkpoint_.valid()) checkpoint_.wait();
+    sqlite3_close(checkpointDatabase_);
+    sqlite3_finalize(insertBlock_);
+    sqlite3_finalize(insertApi_);
+    sqlite3_finalize(insertThread_);
+    sqlite3_finalize(updateTotals_);
     sqlite3_finalize(enter_);
     sqlite3_finalize(leave_);
     if (database_) sqlite3_close(database_);
@@ -168,6 +411,12 @@ bool TraceStore::HasUnfinishedCalls(int64_t target)
     return statement.Next();
 }
 
+static void PassiveCheckpoint(sqlite3* database)
+{
+    auto result = sqlite3_wal_checkpoint_v2(database, "main", SQLITE_CHECKPOINT_PASSIVE, nullptr, nullptr);
+    if (result != SQLITE_BUSY) SqlCheck(result, database);
+}
+
 void TraceStore::Flush()
 {
     // Publish unfinished calls on the same timer as completed calls, with a bounded staging budget.
@@ -177,20 +426,52 @@ void TraceStore::Flush()
         WriteEntry(entry->first.target, entry->second);
         RecycleEntry(entry);
     }
-    if (!pending_) return;
-    Statement totals(database_, "UPDATE session SET total_calls=?");
-    totals.Exec(count_);
-    Execute("COMMIT");
-    pending_ = 0;
+    if (pending_)
+    {
+        FlushInputBlocks();
+        SqlCheck(sqlite3_bind_int64(updateTotals_, 1, static_cast<sqlite3_int64>(count_)), database_);
+        SqlCheck(sqlite3_step(updateTotals_), database_);
+        SqlCheck(sqlite3_reset(updateTotals_), database_);
+        Execute("COMMIT");
+        pending_ = 0;
+    }
+
+    // Space attempts by WAL growth so a reader holding an older snapshot cannot trigger work on every commit.
+    if (walFrames_ < lastCheckpointFrame_) lastCheckpointFrame_ = 0;
+    if (walFrames_ - lastCheckpointFrame_ < CheckpointIntervalPages) return;
+    // Let the writer catch up at 32 MiB when continuous commits prevent the WAL from restarting.
+    const bool catchUp = walFrames_ >= ForegroundCheckpointPages;
+    if (checkpoint_.valid())
+    {
+        if (!catchUp && checkpoint_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+        checkpoint_.get();
+    }
+    lastCheckpointFrame_ = walFrames_;
+    if (catchUp) PassiveCheckpoint(database_);
+    else checkpoint_ = std::async(std::launch::async, PassiveCheckpoint, checkpointDatabase_);
+}
+
+void TraceStore::Finish()
+{
+    Flush();
+    if (checkpoint_.valid()) checkpoint_.get();
+    PassiveCheckpoint(database_);
 }
 
 int64_t TraceStore::AddTarget(uint32_t processId, const std::wstring& image, int64_t parent, uint64_t installedMask,
     uint32_t pointerSize)
 {
+    Flush();
     Statement statement(database_, "INSERT INTO targets(pid,image,parent,installed_mask,state,pointer_size) "
         "VALUES(?,?,?,?, 'Capturing',?)");
     statement.Exec(processId, Utf8(image), parent, installedMask, static_cast<int>(pointerSize));
-    return sqlite3_last_insert_rowid(database_);
+    const auto id = sqlite3_last_insert_rowid(database_);
+    if (id >= 2 && !multiTargetIndexed_)
+    {
+        Execute("CREATE INDEX IF NOT EXISTS calls_process ON call_records(target,started,id,api)");
+        multiTargetIndexed_ = true;
+    }
+    return id;
 }
 
 void TraceStore::TargetState(int64_t target, const std::wstring& state, bool exited)
@@ -200,7 +481,7 @@ void TraceStore::TargetState(int64_t target, const std::wstring& state, bool exi
     {
         Flush();
         Begin();
-        auto sql = "UPDATE calls SET flags=flags|" + std::to_string(Continuation) +
+        auto sql = "UPDATE call_records SET flags=flags|" + std::to_string(Continuation) +
             " WHERE target=? AND ended IS NULL AND (flags & " + std::to_string(Continuation) + ")=0";
         Statement interrupted(database_, sql.c_str());
         interrupted.Exec(target);
@@ -290,7 +571,11 @@ void TraceStore::Add(int64_t target, const RecordView& record)
             event.arguments[8]);
         sqlite3_bind_blob64(completion.value, 13, record.payload.data(), bytes, SQLITE_STATIC);
         completion.Exec();
-        Statement update(database_, "UPDATE calls SET flags=(flags & ?1)|?2,output=?3 WHERE target=?4 AND id=?5");
+        if (record.payload.size() > bytes) FlushInputBlocks();
+        Statement update(database_, "UPDATE call_records SET flags=(flags & ?1)|?2,"
+            "output=CASE WHEN length(?3)>0 THEN "
+            "pack_return((SELECT entry FROM call_inputs WHERE rowid=call_records.rowid),?3) ELSE ?3 END,"
+            "output_length=length(?3) WHERE target=?4 AND id=?5");
         update.Bind(~static_cast<int64_t>(Failed | AsyncPending | AsyncCancelled));
         sqlite3_bind_int(update.value, 2, event.flags & (AsyncCompleted | AsyncCancelled | Failed));
         sqlite3_bind_blob64(
@@ -357,9 +642,16 @@ void TraceStore::Add(int64_t target, const RecordView& record)
         metadata.layout[std::size(metadata.layout) - 1] = 0;
         if (metadata.category >= ApiCategory::Count) throw std::runtime_error("Invalid API category.");
         Begin();
-        Statement api(database_, "INSERT OR IGNORE INTO apis VALUES(?,?,?,?,?,?,?)");
-        api.Exec(target, static_cast<int>(event.api), metadata.module, metadata.name, Utf8(metadata.parameters),
-            std::min(metadata.argumentCount, MaximumArguments), static_cast<int>(metadata.category));
+        auto parameters = Utf8(metadata.parameters);
+        sqlite3_bind_int64(insertApi_, 1, target);
+        sqlite3_bind_int(insertApi_, 2, static_cast<int>(event.api));
+        sqlite3_bind_text(insertApi_, 3, metadata.module, -1, SQLITE_STATIC);
+        sqlite3_bind_text(insertApi_, 4, metadata.name, -1, SQLITE_STATIC);
+        sqlite3_bind_text(insertApi_, 5, parameters.c_str(), static_cast<int>(parameters.size()), SQLITE_STATIC);
+        sqlite3_bind_int(insertApi_, 6, static_cast<int>(std::min(metadata.argumentCount, MaximumArguments)));
+        sqlite3_bind_int(insertApi_, 7, static_cast<int>(metadata.category));
+        SqlCheck(sqlite3_step(insertApi_), database_);
+        SqlCheck(sqlite3_reset(insertApi_), database_);
         if (metadata.layout[0])
         {
             Statement layout(database_, "INSERT OR IGNORE INTO api_layouts VALUES(?,?,?)");
@@ -370,8 +662,27 @@ void TraceStore::Add(int64_t target, const RecordView& record)
                 std::min(metadata.argumentCount, MaximumArguments);
         return;
     }
-    if ((event.api >= Api::Count && !IsDynamicApi(event.api)) ||
-        (event.kind != EventKind::Enter && event.kind != EventKind::Leave))
+    if (event.api >= Api::Count && !IsDynamicApi(event.api))
+        throw std::runtime_error("Unsupported capture record.");
+    if (event.kind == EventKind::Completed)
+    {
+        if (record.inputBytes > record.payload.size())
+            throw std::runtime_error("Invalid capture record.");
+        Event entryEvent = event;
+        entryEvent.kind = EventKind::Enter;
+        entryEvent.timestamp = record.entryTimestamp;
+        entryEvent.payloadBytes = record.inputBytes;
+        Event leaveEvent = event;
+        leaveEvent.kind = EventKind::Leave;
+        leaveEvent.payloadBytes = static_cast<uint32_t>(record.payload.size()) - record.inputBytes;
+        RecordView entryView{entryEvent, record.payload.first(record.inputBytes)};
+        RecordView leaveView{leaveEvent, record.payload.subspan(record.inputBytes)};
+        WriteEntry(target, entryView, &leaveView);
+        ++count_;
+        if (pending_ >= MaxPendingTransactionOps) Flush();
+        return;
+    }
+    if (event.kind != EventKind::Enter && event.kind != EventKind::Leave)
         throw std::runtime_error("Unsupported capture record.");
 
     // Merge short calls before their scheduled commit, retaining entry visibility for held or blocked calls.
@@ -409,6 +720,7 @@ void TraceStore::Add(int64_t target, const RecordView& record)
     else
     {
         Begin();
+        if (!record.payload.empty()) FlushInputBlocks();
         auto statement = leave_;
         sqlite3_bind_int64(statement, 1, event.timestamp);
         sqlite3_bind_int64(statement, 2, event.result);
@@ -421,7 +733,6 @@ void TraceStore::Add(int64_t target, const RecordView& record)
         else sqlite3_bind_null(statement, 8);
         SqlCheck(sqlite3_step(statement), database_);
         SqlCheck(sqlite3_reset(statement), database_);
-        SqlCheck(sqlite3_clear_bindings(statement), database_);
     }
     // Bound transaction size without forcing a commit for every queue batch.
     if (pending_ >= MaxPendingTransactionOps) Flush();
@@ -440,6 +751,107 @@ void TraceStore::RecycleEntry(Entries::iterator entry)
     }
 }
 
+void TraceStore::FlushInputBlocks()
+{
+    // Publish each immutable group before its calls become visible or a late return reads the entry.
+    if (blockPage_.empty()) return;
+    SqlCheck(sqlite3_bind_int64(insertBlock_, 1, blockPageId_), database_);
+    SqlCheck(sqlite3_bind_blob64(insertBlock_, 2, blockPage_.data(), blockPage_.size(), SQLITE_TRANSIENT), database_);
+    SqlCheck(sqlite3_step(insertBlock_), database_);
+    SqlCheck(sqlite3_reset(insertBlock_), database_);
+    blockPage_.clear();
+    ++blockPageId_;
+}
+
+sqlite3_int64 TraceStore::InputBlockId(const std::byte* data)
+{
+    // A hash selects a cache slot. Only an exact byte comparison can publish a reference.
+    uint64_t hash = Fnv1aOffsetBasis64, bits = 0;
+    for (size_t index = 0; index < InputBlockBytes; index += sizeof(uint64_t))
+    {
+        uint64_t word;
+        memcpy(&word, data + index, sizeof(word));
+        hash = (hash ^ word) * Fnv1aPrime64;
+        bits |= word;
+    }
+    if (!bits) return 0;
+
+    // Small recordings touch only a fraction of the dictionary's hash slots.
+    constexpr size_t slots = 8 * 1024 * 1024 / InputBlockBytes;
+    constexpr auto groupSize = std::tuple_size_v<InputBlockGroup>;
+    if (inputBlocks_.empty()) inputBlocks_.resize(slots / groupSize);
+    const auto slot = static_cast<size_t>(hash ^ (hash >> 32)) & (slots - 1);
+    auto& group = inputBlocks_[slot / groupSize];
+    if (!group) group = std::make_unique<InputBlockGroup>();
+    auto& block = (*group)[slot % groupSize];
+    if (block.hash != hash || memcmp(data, block.bytes.data(), InputBlockBytes) != 0)
+    {
+        block.hash = hash;
+        block.id = 0;
+        memcpy(block.bytes.data(), data, InputBlockBytes);
+        return -1;
+    }
+    if (block.id) return block.id;
+
+    // A spare block leaves room for SQLite's row header and separates consecutive pages' ranges.
+    if (blockPage_.size() == (BlocksPerPage - 1) * InputBlockBytes) FlushInputBlocks();
+    auto index = static_cast<sqlite3_int64>(blockPage_.size() / InputBlockBytes);
+    blockPage_.append(reinterpret_cast<const char*>(data), InputBlockBytes);
+    block.id = blockPageId_ * BlocksPerPage + index + 1;
+    return block.id;
+}
+
+bool TraceStore::BindInputBlocks(std::span<const std::byte> input)
+{
+    if (input.size() < InputBlockBytes) return false;
+
+    // A negative range selects literal bytes. Zero fills a range, and a positive ID selects a dictionary block.
+    inputParts_ = "[";
+    inputLiterals_.clear();
+    size_t firstLiteral = 0;
+    auto appendLiteral = [&](size_t end)
+    {
+        if (firstLiteral == end) return;
+        AppendRange(inputParts_, -1 - static_cast<sqlite3_int64>(inputLiterals_.size()), end - firstLiteral);
+        inputLiterals_.append(reinterpret_cast<const char*>(input.data() + firstLiteral), end - firstLiteral);
+    };
+    sqlite3_int64 range = 0, next = 0;
+    size_t rangeBytes = 0;
+    auto appendShared = [&]
+    {
+        if (range > 0 && rangeBytes == InputBlockBytes)
+        {
+            AppendNumber(inputParts_, range);
+            inputParts_ += ',';
+        }
+        else AppendRange(inputParts_, range, rangeBytes);
+    };
+    for (size_t offset = 0; offset + InputBlockBytes <= input.size(); offset += InputBlockBytes)
+    {
+        auto id = InputBlockId(input.data() + offset);
+        if (id < 0) continue;
+        if (rangeBytes && firstLiteral == offset && id == next) rangeBytes += InputBlockBytes;
+        else
+        {
+            if (rangeBytes) appendShared();
+            appendLiteral(offset);
+            range = id;
+            rangeBytes = InputBlockBytes;
+        }
+        next = id ? id + 1 : 0;
+        firstLiteral = offset + InputBlockBytes;
+    }
+    if (!rangeBytes) return false;
+    appendShared();
+    appendLiteral(input.size());
+    inputParts_.back() = ']';
+    if (inputParts_.size() + inputLiterals_.size() >= input.size()) return false;
+    SqlCheck(sqlite3_bind_blob64(enter_, 18, inputLiterals_.data(), inputLiterals_.size(), SQLITE_STATIC), database_);
+    SqlCheck(sqlite3_bind_text64(enter_, 19, inputParts_.data(), inputParts_.size(), SQLITE_STATIC, SQLITE_UTF8),
+        database_);
+    return true;
+}
+
 void TraceStore::WriteEntry(int64_t target, const RecordView& entry, const RecordView* leaving)
 {
     Begin();
@@ -447,8 +859,10 @@ void TraceStore::WriteEntry(int64_t target, const RecordView& entry, const Recor
     uint64_t threadKey = (static_cast<uint64_t>(target) << 32) | event.threadId;
     if (!threads_.contains(threadKey))
     {
-        Statement thread(database_, "INSERT OR IGNORE INTO threads VALUES(?,?)");
-        thread.Exec(target, event.threadId);
+        sqlite3_bind_int64(insertThread_, 1, target);
+        sqlite3_bind_int64(insertThread_, 2, event.threadId);
+        SqlCheck(sqlite3_step(insertThread_), database_);
+        SqlCheck(sqlite3_reset(insertThread_), database_);
         if (threads_.size() < 65536) threads_.insert(threadKey);
     }
     auto statement = enter_;
@@ -470,19 +884,32 @@ void TraceStore::WriteEntry(int64_t target, const RecordView& entry, const Recor
     sqlite3_bind_blob(statement, 9, event.arguments, static_cast<int>(argumentCount * sizeof(uint64_t)), SQLITE_STATIC);
     sqlite3_bind_int(statement, 10, leaving ? leaving->event.flags : event.flags);
     sqlite3_bind_blob64(statement, 11, entry.payload.data(), entry.payload.size(), SQLITE_STATIC);
+    if (!BindInputBlocks(entry.payload))
+    {
+        sqlite3_bind_null(statement, 18);
+        sqlite3_bind_null(statement, 19);
+    }
     sqlite3_bind_int64(statement, 16, static_cast<sqlite3_int64>(event.moduleEpoch));
     if (leaving)
     {
         sqlite3_bind_int64(statement, 12, leaving->event.timestamp);
         if (leaving->event.flags & DurationMeasured)
             sqlite3_bind_int64(statement, 17, leaving->event.adjustedDuration);
+        else sqlite3_bind_null(statement, 17);
         sqlite3_bind_int64(statement, 13, leaving->event.result);
         sqlite3_bind_int(statement, 14, leaving->event.error);
         sqlite3_bind_blob64(statement, 15, leaving->payload.data(), leaving->payload.size(), SQLITE_STATIC);
     }
+    else
+    {
+        sqlite3_bind_null(statement, 12);
+        sqlite3_bind_null(statement, 13);
+        sqlite3_bind_null(statement, 14);
+        sqlite3_bind_null(statement, 15);
+        sqlite3_bind_null(statement, 17);
+    }
     SqlCheck(sqlite3_step(statement), database_);
     SqlCheck(sqlite3_reset(statement), database_);
-    SqlCheck(sqlite3_clear_bindings(statement), database_);
 }
 
 std::wstring ColumnText(sqlite3_stmt* statement, int column)
@@ -684,16 +1111,29 @@ void ResolveCaller(const std::vector<ModuleRow>& modules, CallRow& call)
     }
 }
 
+bool HasProcessIndex(sqlite3* raw)
+{
+    Statement index(raw, "SELECT 1 FROM sqlite_master WHERE type='index' AND name='calls_process'");
+    return index.Next();
+}
+
 // Columns and joins shared by page, detail and view queries; ?11 supplies the unclassified category.
-std::string CallSelect(bool payload, bool summary, bool threadDelta, const std::string& marks)
+std::string CallSelect(bool payload, bool summary, bool threadDelta, bool processIndexed, const std::string& marks)
 {
     // Find predecessor timestamps before applying display filters, keeping deltas stable.
     std::string sql = "SELECT c.target,c.id,t.pid,c.tid,c.api,c.started,c.ended,c.result,c.error,c.flags,c.arguments,";
     sql += payload ? "c.input,c.output," : summary ? "substr(c.input,1,768),substr(c.output,1,768)," : "NULL,NULL,";
-    sql += "c.started-(SELECT p.started FROM calls p WHERE p.target=c.target ";
-    if (threadDelta) sql += "AND p.tid=c.tid ";
-    sql += "AND (p.started,p.id)<(c.started,c.id)"
-        " ORDER BY p.started DESC,p.id DESC LIMIT 1),c.caller,COALESCE(d.module,a.module,''),"
+    if (threadDelta)
+        sql += "c.started-(SELECT p.started FROM calls p WHERE p.target=c.target AND p.tid=c.tid "
+            "AND (p.started,p.id)<(c.started,c.id) ORDER BY p.started DESC,p.id DESC LIMIT 1),";
+    else if (processIndexed)
+        sql += "c.started-(SELECT p.started FROM calls p WHERE p.target=c.target "
+            "AND (p.started,p.id)<(c.started,c.id) ORDER BY p.started DESC,p.id DESC LIMIT 1),";
+    else
+        sql += "c.started-(SELECT p.started FROM calls p WHERE +p.target=c.target "
+            "AND (p.started,p.target,p.id)<(c.started,c.target,c.id) "
+            "ORDER BY p.started DESC,p.target DESC,p.id DESC LIMIT 1),";
+    sql += "c.caller,COALESCE(d.module,a.module,''),"
         "COALESCE(d.name,a.name,'Unknown API'),COALESCE(d.parameters,a.parameters,''),"
         "COALESCE(d.argument_count,a.argument_count,0),COALESCE(d.category,a.category,?11),"
         "c.parent,c.depth,c.rowid," + marks + ",c.module_epoch,t.pointer_size,c.adjusted_duration "
@@ -793,6 +1233,8 @@ TracePage TraceStore::ReadPage(const std::wstring& path, const Query& query)
     TracePage page;
     std::unique_ptr<sqlite3, decltype(&sqlite3_close)> database(OpenTrace(path, page), sqlite3_close);
     auto raw = database.get();
+    SqlCheck(sqlite3_exec(raw, "BEGIN", nullptr, nullptr, nullptr), raw);
+    const bool processIndexed = HasProcessIndex(raw);
     if (query.includeMetadata)
     {
         ReadTargets(raw, page);
@@ -801,8 +1243,9 @@ TracePage TraceStore::ReadPage(const std::wstring& path, const Query& query)
         while (threads.Next())
             page.threads.push_back(static_cast<uint32_t>(sqlite3_column_int64(threads.value, 0)));
     }
-    auto sql = CallSelect(query.includePayload, query.includeSummary, query.thread != 0) + "WHERE 1=1 ";
-    if (query.target) sql += "AND c.target=?1 ";
+    auto sql = CallSelect(query.includePayload, query.includeSummary, query.thread != 0, processIndexed) + "WHERE 1=1 ";
+    if (query.target)
+        sql += (query.thread || query.callId || processIndexed) ? "AND c.target=?1 " : "AND +c.target=?1 ";
     if (query.thread) sql += "AND c.tid=?2 ";
     if (query.callId) sql += "AND c.id=?6 ";
 
