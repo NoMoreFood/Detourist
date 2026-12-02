@@ -11,7 +11,7 @@ namespace Detourist
 constexpr uint64_t ThreadIdTimeoutMs = 5000;
 constexpr DWORD ThreadIdPollMs = 1;
 constexpr DWORD AcquireSpaceTimeoutMs = 10;
-constexpr uint32_t ReadBatchMaximum = 32;
+constexpr uint32_t ReadBatchMaximum = 256;
 
 Transport::Transport(TransportStartup& startup) noexcept
     : mapping_(reinterpret_cast<HANDLE>(static_cast<uintptr_t>(startup.handles.mapping))),
@@ -54,13 +54,29 @@ void Transport::Create(const std::wstring& name, uint32_t processId, uint32_t bu
     uint64_t captureMask, bool followChildren, const std::wstring& catalogName)
 {
     name_ = name;
-    // Allocate a fixed memory budget independent of trace length.
+    // Allocate compact inline slots plus a shared overflow tier within a fixed memory budget.
     bufferLimit = std::clamp(bufferLimit, MinimumBufferLimit, MaximumBufferLimit);
     uint32_t payload = (bufferLimit + sizeof(Value)) * 2 * MaximumArguments + MaximumStack * sizeof(uint64_t);
-    uint32_t stride = Align64(static_cast<uint32_t>(sizeof(Slot)) + payload);
+    uint32_t inlinePayload = std::min(payload, InlineSlotPayloadBytes);
+    uint32_t stride = Align64(static_cast<uint32_t>(sizeof(Slot)) + inlinePayload);
+    uint32_t overflowStride = payload > inlinePayload ?
+        Align64(static_cast<uint32_t>(sizeof(OverflowSlot)) + payload) : 0;
+    uint32_t overflowCapacity = 0;
+    if (overflowStride)
+    {
+        constexpr uint32_t maxOverflowBudget = 4 * 1024 * 1024 + 512 * 1024;
+        overflowCapacity = std::clamp(maxOverflowBudget / overflowStride, 2u, 64u);
+        while (overflowCapacity > 2 &&
+            uint64_t{sizeof(SharedHeader)} + 256ull * stride + uint64_t{overflowCapacity} * overflowStride >
+                TransportBudget)
+            --overflowCapacity;
+    }
+    const uint64_t overflowBytes = uint64_t{overflowCapacity} * overflowStride;
     uint32_t capacity = 2;
-    while ((capacity * 2ull * stride + sizeof(SharedHeader)) <= TransportBudget) capacity *= 2;
-    uint32_t bytes = static_cast<uint32_t>(sizeof(SharedHeader)) + capacity * stride;
+    while ((capacity * 2ull * stride + sizeof(SharedHeader) + overflowBytes) <= TransportBudget &&
+        capacity * 2 <= MaximumTransportCapacity) capacity *= 2;
+    uint32_t overflowOffset = static_cast<uint32_t>(sizeof(SharedHeader)) + capacity * stride;
+    uint32_t bytes = overflowOffset + static_cast<uint32_t>(overflowBytes);
     mapping_.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, name.c_str()));
     Check(static_cast<bool>(mapping_), "Create capture buffer");
     if (GetLastError() == ERROR_ALREADY_EXISTS) throw std::runtime_error("Capture buffer already exists.");
@@ -72,10 +88,14 @@ void Transport::Create(const std::wstring& name, uint32_t processId, uint32_t bu
     header_->controllerId = GetCurrentProcessId();
     if (catalogName.size() >= std::size(header_->catalogMapping))
         throw std::runtime_error("API catalog mapping name exceeds the protocol limit.");
-    std::copy(catalogName.begin(), catalogName.end(), header_->catalogMapping);
+    std::ranges::copy(catalogName, header_->catalogMapping);
     header_->capacity = capacity;
     header_->stride = stride;
     header_->payloadCapacity = payload;
+    header_->inlinePayloadCapacity = inlinePayload;
+    header_->overflowCapacity = overflowCapacity;
+    header_->overflowStride = overflowStride;
+    header_->overflowOffset = overflowOffset;
     header_->bufferLimit = bufferLimit;
     header_->mappingBytes = bytes;
     header_->stackDepth = std::min(stackDepth, MaximumStack);
@@ -84,6 +104,7 @@ void Transport::Create(const std::wstring& name, uint32_t processId, uint32_t bu
     header_->pageBytes = system.dwPageSize;
     header_->followChildren = followChildren;
     header_->enabledFilters = static_cast<LONGLONG>(CaptureFilters(captureMask, AllCategories));
+    header_->wrapGeneration = 1;
     header_->entryApi = -1;
     header_->exitApi = -1;
     LARGE_INTEGER frequency;
@@ -91,6 +112,7 @@ void Transport::Create(const std::wstring& name, uint32_t processId, uint32_t bu
     header_->frequency = frequency.QuadPart;
     header_->captureIdentity = static_cast<uint64_t>(Clock());
     header_->freeSlots = 1;
+    header_->freeOverflowSlots = overflowCapacity ? 1 : 0;
     header_->asyncFree = 1;
     for (uint32_t index = 0; index < AsyncIoCapacity; ++index)
         header_->asyncIo[index].next = index + 1 < AsyncIoCapacity ? index + 2 : 0;
@@ -100,6 +122,8 @@ void Transport::Create(const std::wstring& name, uint32_t processId, uint32_t bu
         slot->index = index + 1;
         slot->next = index + 1 < capacity ? index + 2 : 0;
     }
+    for (uint32_t index = 0; index < overflowCapacity; ++index)
+        PoolOverflowSlot(header_, index)->next = index + 1 < overflowCapacity ? index + 2 : 0;
 
     // Keep wakeups and debugger control independent of record storage.
     Check(BindEvents(true), "Create capture signals");
@@ -335,7 +359,8 @@ void Transport::ServiceThreadIds(HANDLE process, DWORD pid) noexcept
 {
     constexpr auto pending = static_cast<LONG>(ThreadIdState::Pending);
     constexpr auto processing = static_cast<LONG>(ThreadIdState::Processing);
-    if (!header_ || InterlockedCompareExchange(&header_->threadIds.state, processing, pending) != pending) return;
+    if (!header_ || header_->threadIds.state != pending ||
+        InterlockedCompareExchange(&header_->threadIds.state, processing, pending) != pending) return;
     auto& request = header_->threadIds;
     DWORD count = 0;
     auto failed = []() noexcept
@@ -394,7 +419,7 @@ Slot* Transport::Acquire()
 
 void Transport::Publish(Slot* slot)
 {
-    if (PublishSlot(header_, slot)) SetEvent(data_.get());
+    if (PublishSlot(header_, slot) && header_->collectorWaiting) SetEvent(data_.get());
 }
 
 bool Transport::Read(Record& record)
@@ -403,6 +428,8 @@ bool Transport::Read(Record& record)
     {
         record.event = view.event;
         record.payload.assign(view.payload.begin(), view.payload.end());
+        record.entryTimestamp = view.entryTimestamp;
+        record.inputBytes = view.inputBytes;
     }) != 0;
 }
 
@@ -456,9 +483,41 @@ uint32_t Transport::ReadBatch(uint32_t limit, const void* context,
             }
         }
         auto slot = PoolSlot(header_, readHead_ - 1);
-        if (slot->event.payloadBytes > header_->payloadCapacity) throw std::runtime_error("Invalid capture record.");
-        consume(context, {slot->event, {Payload(slot), slot->event.payloadBytes}});
+        const auto overflowIndex = slot->overflowIndex;
+        const std::byte* payloadData = reinterpret_cast<const std::byte*>(slot) + sizeof(Slot);
+        uint32_t maxPayload = header_->inlinePayloadCapacity;
+        if (overflowIndex)
+        {
+            if (overflowIndex > header_->overflowCapacity) throw std::runtime_error("Invalid capture record.");
+            payloadData = OverflowPayload(header_, overflowIndex - 1);
+            maxPayload = header_->payloadCapacity;
+        }
+        if (slot->event.payloadBytes > maxPayload ||
+            (slot->event.kind == EventKind::Completed && slot->inputBytes > slot->event.payloadBytes))
+            throw std::runtime_error("Invalid capture record.");
+        consume(context,
+            {slot->event, {payloadData, slot->event.payloadBytes}, slot->entryTimestamp, slot->inputBytes});
         readHead_ = static_cast<uint32_t>(slot->next);
+
+        // The small overflow tier returns immediately so producers do not wait for the rest of the batch.
+        if (overflowIndex)
+        {
+            auto overflow = PoolOverflowSlot(header_, overflowIndex - 1);
+            auto head = ReadShared64(header_->freeOverflowSlots);
+            for (;;)
+            {
+                overflow->next = PoolIndex(head);
+                auto observed = InterlockedCompareExchange64(&header_->freeOverflowSlots,
+                    NextPoolHead(head, overflowIndex), head);
+                if (observed == head) break;
+                head = observed;
+            }
+        }
+        slot->overflowIndex = 0;
+        slot->bufferDelta = 0;
+        slot->inputBytes = 0;
+        slot->payloadOffset = 0;
+        slot->entryTimestamp = 0;
         slot->next = freeHead ? freeHead->index : 0;
         if (!freeHead) freeTail = slot;
         freeHead = slot;
@@ -466,6 +525,45 @@ uint32_t Transport::ReadBatch(uint32_t limit, const void* context,
         if (++count == batchLimit) release(this);
     }
     return received;
+}
+
+uint32_t Transport::ReadAbandoned(const void* context, void (*consume)(const void*, const RecordView&))
+{
+    // Every slot outside the free and ready lists is still owned by a producer, which no longer runs.
+    const auto capacity = header_->capacity;
+    std::vector<bool> released(capacity);
+    for (auto head : {ReadShared64(header_->freeSlots), ReadShared64(header_->readySlots)})
+    {
+        uint32_t steps = 0;
+        for (auto index = PoolIndex(head); index && index <= capacity && steps++ < capacity && !released[index - 1];
+            index = PoolIndex(PoolSlot(header_, index - 1)->next)) released[index - 1] = true;
+    }
+    for (auto index = readHead_; index && index <= capacity && !released[index - 1];
+        index = PoolIndex(PoolSlot(header_, index - 1)->next)) released[index - 1] = true;
+
+    // Only completed deferred entries are recoverable; a slot abandoned while being written stays uncommitted.
+    uint32_t recovered = 0;
+    for (uint32_t index = 0; index < capacity; ++index)
+    {
+        auto slot = PoolSlot(header_, index);
+        if (released[index] || !slot->entryTimestamp || slot->event.kind != EventKind::Enter || slot->overflowIndex ||
+            slot->bufferDelta || slot->payloadOffset || slot->event.payloadBytes > header_->inlinePayloadCapacity)
+            continue;
+        consume(context, {slot->event, {reinterpret_cast<const std::byte*>(slot) + sizeof(Slot),
+            slot->event.payloadBytes}, slot->entryTimestamp, 0});
+        slot->entryTimestamp = 0;
+        auto head = ReadShared64(header_->freeSlots);
+        for (;;)
+        {
+            slot->next = PoolIndex(head);
+            auto observed = InterlockedCompareExchange64(&header_->freeSlots, NextPoolHead(head, index + 1), head);
+            if (observed == head) break;
+            head = observed;
+        }
+        ++recovered;
+    }
+    if (recovered) InterlockedAdd64(&header_->dequeue, recovered);
+    return recovered;
 }
 
 void Transport::Stop()

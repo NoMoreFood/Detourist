@@ -4,7 +4,7 @@
 
 namespace Detourist
 {
-inline uint32_t AuditArgumentCount(uint32_t flags)
+constexpr uint32_t AuditArgumentCount(uint32_t flags)
 {
     // Some audit flags consume an extra index or obtain the logon ID directly from a token.
     switch (flags & AP_ParamTypeMask)

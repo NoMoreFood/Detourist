@@ -11,7 +11,9 @@ namespace Detourist
 #pragma warning(push)
 #pragma warning(disable: 4995)
 constexpr uint32_t ProtocolMagic = 0x52555444;
-constexpr uint32_t ProtocolVersion = 29;
+constexpr uint32_t ProtocolVersion = 31;
+constexpr uint32_t InlineSlotPayloadBytes = 3712;
+constexpr uint32_t MaximumTransportCapacity = 2048;
 constexpr uint32_t MaximumStack = 48;
 constexpr uint32_t MaximumArguments = 32;
 constexpr uint32_t RawArgumentCount = 20;
@@ -43,7 +45,7 @@ constexpr uint64_t Fnv1aPrime64 = 1099511628211ull;
 constexpr uint32_t Fnv1aOffsetBasis32 = 2166136261u;
 constexpr uint32_t Fnv1aPrime32 = 16777619u;
 
-inline uint64_t ApiNameHash(std::string_view name)
+constexpr uint64_t ApiNameHash(std::string_view name)
 {
     uint64_t hash = Fnv1aOffsetBasis64;
     for (const auto character : name) hash = (hash ^ static_cast<uint8_t>(character)) * Fnv1aPrime64;
@@ -158,7 +160,7 @@ constexpr uint64_t CaptureFilters(uint64_t sources, uint64_t categories)
 {
     return (sources & AllApis) | ((categories & AllCategories) << 32);
 }
-inline bool FilterEnabled(uint64_t filters, uint64_t source, uint64_t category)
+constexpr bool FilterEnabled(uint64_t filters, uint64_t source, uint64_t category)
 {
     return (filters & source) && ((filters >> 32) & category);
 }
@@ -407,12 +409,12 @@ enum class AsyncIoRole : uint32_t
 };
 enum class AsyncIoSource : uint32_t { Result = 1, CompletionPort, Apc, Event, Return, Rpc };
 enum class AsyncIoDomain : uint32_t { Win32 = 1, NtStatus, Winsock, Rpc };
-constexpr bool IsValidAsyncIoSource(uint64_t value)
+[[nodiscard]] constexpr bool IsValidAsyncIoSource(uint64_t value)
 {
     return value >= static_cast<uint64_t>(AsyncIoSource::Result) &&
         value <= static_cast<uint64_t>(AsyncIoSource::Rpc);
 }
-constexpr bool IsValidAsyncIoDomain(uint64_t value)
+[[nodiscard]] constexpr bool IsValidAsyncIoDomain(uint64_t value)
 {
     return value >= static_cast<uint64_t>(AsyncIoDomain::Win32) &&
         value <= static_cast<uint64_t>(AsyncIoDomain::Rpc);
@@ -525,7 +527,7 @@ struct TransportStartup
 static_assert(sizeof(TransportHandles) == 72 && sizeof(TransportStartup) == 88);
 
 template<class Character>
-bool ParseTransportNumber(std::basic_string_view<Character> text, uint64_t& value)
+[[nodiscard]] bool ParseTransportNumber(std::basic_string_view<Character> text, uint64_t& value)
 {
     value = 0;
     for (auto character : text)
@@ -547,11 +549,16 @@ struct alignas(64) SharedHeader
     uint32_t capacity;
     uint32_t stride;
     uint32_t payloadCapacity;
+    uint32_t inlinePayloadCapacity;
+    uint32_t overflowCapacity;
+    uint32_t overflowStride;
+    uint32_t overflowOffset;
     uint32_t bufferLimit;
     uint32_t mappingBytes;
     uint32_t stackDepth;
     uint32_t pageBytes;
     uint32_t followChildren;
+    uint32_t rawPointerProbes;
     uint32_t installedExportCount;
     wchar_t catalogMapping[CatalogMappingCapacity];
     int64_t frequency;
@@ -590,6 +597,7 @@ struct alignas(64) SharedHeader
     volatile LONGLONG installedApis;
     volatile LONGLONG entryBreaks;
     volatile LONGLONG exitBreaks;
+    volatile LONGLONG wrapGeneration;
     volatile LONGLONG nextCallId;
     // Admitted calls retain the agent's session mapping; recording calls still owe a published return.
     volatile LONGLONG activeCalls;
@@ -597,9 +605,11 @@ struct alignas(64) SharedHeader
     volatile LONGLONG waitTicks;
     alignas(64) volatile LONGLONG freeSlots;
     volatile LONGLONG enqueue;
+    alignas(64) volatile LONGLONG freeOverflowSlots;
     alignas(64) volatile LONGLONG readySlots;
-    volatile LONGLONG published;
     alignas(64) volatile LONGLONG dequeue;
+    // Producers signal published records only while the collector sleeps on an empty queue.
+    volatile LONG collectorWaiting;
     Breakpoint breakpoint;
     ChildRequest children[ChildRequestCapacity];
     ThreadIdRequest threadIds;
@@ -613,7 +623,7 @@ struct alignas(64) SharedHeader
 };
 
 // Atomic hash slots let capture threads check exclusions without locks, strings or allocations.
-inline bool ApiExcluded(const SharedHeader& header, uint64_t hash)
+[[nodiscard]] inline bool ApiExcluded(const SharedHeader& header, uint64_t hash)
 {
     if (!header.excludedApiCount) return false;
     auto slot = static_cast<uint32_t>(hash) & (ApiExclusionSlots - 1);
@@ -627,15 +637,33 @@ inline bool ApiExcluded(const SharedHeader& header, uint64_t hash)
     return false;
 }
 
+struct alignas(8) OverflowSlot
+{
+    volatile LONGLONG next;
+};
+static_assert(sizeof(OverflowSlot) == 8);
+
 struct alignas(64) Slot
 {
     volatile LONGLONG next;
     Event event;
     uint32_t index;
+    uint32_t overflowIndex;
+    int32_t bufferDelta;
+    uint32_t inputBytes;
+    uint32_t payloadOffset;
+    int64_t entryTimestamp;
 };
+static_assert(sizeof(Slot) == 384);
 #pragma warning(pop)
 
-inline uint32_t Align64(uint32_t value) { return (value + 63) & ~uint32_t{63}; }
+inline uint32_t SlotMaxRemaining(const Slot* slot, const SharedHeader* header)
+{
+    const auto used = slot->payloadOffset + slot->event.payloadBytes;
+    return used < header->payloadCapacity ? header->payloadCapacity - used : 0;
+}
+
+constexpr uint32_t Align64(uint32_t value) { return (value + 63) & ~uint32_t{63}; }
 #ifdef DETOURIST_INSTRUCTION_CLIENT
 int64_t Clock();
 #else

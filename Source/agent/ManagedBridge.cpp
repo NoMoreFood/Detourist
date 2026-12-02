@@ -1,6 +1,8 @@
 #include "Agent.h"
 #include "ProfilerBridge.h"
+#include "TransportPool.h"
 #include <algorithm>
+#include <bit>
 #include <memory>
 #include <new>
 #include <span>
@@ -21,18 +23,94 @@ struct ManagedDefinition
 };
 
 constexpr size_t ManagedDefinitionCapacity = 65536;
+constexpr size_t BoundObserverSlotCapacity = 4096;
+constexpr size_t DetachedThreadTableCapacity = 4096;
+static_assert(std::has_single_bit(DetachedThreadTableCapacity));
+constexpr size_t DetachedThreadMask = DetachedThreadTableCapacity - 1;
+constexpr DWORD DetachedThreadTombstone = 1;
 constexpr unsigned ManagedPageShift = 12;
 constexpr size_t ManagedCodePageCount = size_t{1} << (32 - ManagedPageShift);
 
-SRWLOCK ManagedDefinitionsLock = SRWLOCK_INIT;
-std::array<std::atomic<ManagedDefinition*>, ManagedDefinitionCapacity> ManagedDefinitions{};
-uint32_t ManagedDefinitionCount = 0;
+static SRWLOCK ManagedDefinitionsLock = SRWLOCK_INIT;
+static std::array<std::atomic<ManagedDefinition*>, ManagedDefinitionCapacity> ManagedDefinitions{};
+static std::array<std::atomic<uint64_t>, BoundObserverSlotCapacity> BoundObserverGenerations{};
+static std::array<std::atomic<DWORD>, DetachedThreadTableCapacity> DetachedObserverThreads{};
+static std::atomic<uint64_t> NextBoundObserverGeneration = 1;
+[[msvc::no_tls_guard]] static constinit thread_local uint32_t BoundObserverSlot = 0;
+[[msvc::no_tls_guard]] static constinit thread_local uint64_t BoundObserverGeneration = 0;
+static uint32_t ManagedDefinitionCount = 0;
 volatile LONG ManagedProfilerState = static_cast<LONG>(ManagedState::Inactive);
-void WINAPI ManagedStatus(uint32_t state);
+static void WINAPI ManagedStatus(uint32_t state);
+
+static constexpr size_t DetachedThreadStart(DWORD tid) noexcept { return tid * 2654435761u & DetachedThreadMask; }
+
+bool IsObserverThreadDetached() noexcept
+{
+    const auto tid = CurrentObserverThreadId();
+    if (tid <= DetachedThreadTombstone) return false;
+    const auto start = DetachedThreadStart(tid);
+    for (size_t step = 0; step < DetachedThreadTableCapacity; ++step)
+    {
+        const auto value = DetachedObserverThreads[(start + step) & DetachedThreadMask].load(std::memory_order_acquire);
+        if (!value) return false;
+        if (value == tid) return true;
+    }
+    return false;
+}
+
+void AttachObserverThread() noexcept
+{
+    const auto tid = CurrentObserverThreadId();
+    if (tid <= DetachedThreadTombstone) return;
+    const auto start = DetachedThreadStart(tid);
+    for (size_t step = 0; step < DetachedThreadTableCapacity; ++step)
+    {
+        auto& slot = DetachedObserverThreads[(start + step) & DetachedThreadMask];
+        auto value = slot.load(std::memory_order_acquire);
+        if (!value) return;
+        if (value == tid) slot.compare_exchange_strong(value, DetachedThreadTombstone, std::memory_order_acq_rel);
+    }
+}
+
+void DetachObserverThread() noexcept
+{
+    if (NativeThreadReady())
+    {
+        FlushPendingEntrySlot();
+        if (BoundObserverSlot)
+        {
+            auto expected = BoundObserverGeneration;
+            BoundObserverGenerations[BoundObserverSlot - 1].compare_exchange_strong(expected, 0,
+                std::memory_order_acq_rel);
+            BoundObserverSlot = 0;
+            BoundObserverGeneration = 0;
+        }
+    }
+    const auto tid = CurrentObserverThreadId();
+    if (tid <= DetachedThreadTombstone) return;
+    const auto start = DetachedThreadStart(tid);
+    size_t tombstoneIndex = DetachedThreadTableCapacity;
+    for (size_t step = 0; step < DetachedThreadTableCapacity; ++step)
+    {
+        const auto index = (start + step) & DetachedThreadMask;
+        auto value = DetachedObserverThreads[index].load(std::memory_order_acquire);
+        if (value == tid) return;
+        if (value == DetachedThreadTombstone && tombstoneIndex == DetachedThreadTableCapacity) tombstoneIndex = index;
+        if (!value)
+        {
+            const auto target = tombstoneIndex < DetachedThreadTableCapacity ? tombstoneIndex : index;
+            DWORD expected = tombstoneIndex < DetachedThreadTableCapacity ? DetachedThreadTombstone : 0;
+            if (DetachedObserverThreads[target].compare_exchange_strong(expected, tid, std::memory_order_acq_rel))
+                return;
+        }
+    }
+    if (tombstoneIndex < DetachedThreadTableCapacity)
+        DetachedObserverThreads[tombstoneIndex].store(tid, std::memory_order_release);
+}
 
 #if defined(_M_IX86)
 // Plain zero-initialized storage avoids expanding a million atomic constructors during compilation.
-std::array<uint32_t, ManagedCodePageCount> ManagedCodePages{};
+static std::array<uint32_t, ManagedCodePageCount> ManagedCodePages{};
 static_assert(std::atomic_ref<uint32_t>::required_alignment <= alignof(uint32_t));
 
 bool __cdecl ManagedCodeAddress(const void* address)
@@ -42,7 +120,7 @@ bool __cdecl ManagedCodeAddress(const void* address)
 }
 #endif
 
-void WINAPI ManagedNativeCode(uintptr_t address, size_t bytes, BOOL added)
+static void WINAPI ManagedNativeCode(uintptr_t address, size_t bytes, BOOL added)
 {
 #if defined(_M_IX86)
     if (!bytes || bytes - 1 > UINTPTR_MAX - address) return;
@@ -61,14 +139,14 @@ void WINAPI ManagedNativeCode(uintptr_t address, size_t bytes, BOOL added)
 #endif
 }
 
-BOOL WINAPI ManagedGuard(BOOL suppress)
+static BOOL WINAPI ManagedGuard(BOOL suppress)
 {
     return std::exchange(ObserverActive, suppress != FALSE) ? TRUE : FALSE;
 }
 
 CaptureClock* WINAPI ManagedCaptureClock() { return &CaptureTime; }
 
-uint32_t WINAPI RegisterManagedApi(const DynamicApiMetadata* metadata, const char* layout, uint32_t layoutBytes)
+static uint32_t WINAPI RegisterManagedApi(const DynamicApiMetadata* metadata, const char* layout, uint32_t layoutBytes)
 {
     if (!metadata || metadata->argumentCount > MaximumArguments || (layoutBytes && !layout)) return 0;
     auto savedError = GetLastError();
@@ -120,11 +198,16 @@ uint32_t WINAPI RegisterManagedApi(const DynamicApiMetadata* metadata, const cha
     return id;
 }
 
-BOOL WINAPI UpdateManagedApiLayout(uint32_t api, const char* layout, uint32_t bytes)
+static ManagedDefinition* ManagedDefinitionFor(Api api)
 {
-    const auto index = api - ManagedApiStart;
-    if (!layout || !bytes || index >= ManagedDefinitions.size()) return FALSE;
-    auto definition = ManagedDefinitions[index].load(std::memory_order_acquire);
+    const auto index = static_cast<uint32_t>(api) - ManagedApiStart;
+    return index < ManagedDefinitions.size() ? ManagedDefinitions[index].load(std::memory_order_acquire) : nullptr;
+}
+
+static BOOL WINAPI UpdateManagedApiLayout(uint32_t api, const char* layout, uint32_t bytes)
+{
+    if (!layout || !bytes) return FALSE;
+    auto definition = ManagedDefinitionFor(static_cast<Api>(api));
     if (!definition) return FALSE;
     auto savedError = GetLastError();
     auto previous = ManagedGuard(TRUE);
@@ -156,9 +239,7 @@ BOOL WINAPI UpdateManagedApiLayout(uint32_t api, const char* layout, uint32_t by
 
 uint64_t ManagedApiCategoryMask(Api api)
 {
-    const auto index = static_cast<uint32_t>(api) - ManagedApiStart;
-    auto definition = index < ManagedDefinitions.size() ?
-        ManagedDefinitions[index].load(std::memory_order_acquire) : nullptr;
+    auto definition = ManagedDefinitionFor(api);
     return definition ? definition->categoryMask : CategoryMask(ApiCategory::Unclassified);
 }
 
@@ -177,17 +258,13 @@ void RefreshManagedApiCategories()
 
 uint64_t ManagedApiNameHash(Api api)
 {
-    const auto index = static_cast<uint32_t>(api) - ManagedApiStart;
-    auto definition = index < ManagedDefinitions.size() ?
-        ManagedDefinitions[index].load(std::memory_order_acquire) : nullptr;
+    auto definition = ManagedDefinitionFor(api);
     return definition ? definition->nameHash : 0;
 }
 
 bool PublishManagedApiMetadata(Api api, Transport* transport)
 {
-    const auto index = static_cast<uint32_t>(api) - ManagedApiStart;
-    auto definition = index < ManagedDefinitions.size() ?
-        ManagedDefinitions[index].load(std::memory_order_acquire) : nullptr;
+    auto definition = ManagedDefinitionFor(api);
     if (!definition) return false;
     auto header = transport->Header();
     if (definition->publishedSession.load(std::memory_order_acquire) == header->captureIdentity) return true;
@@ -216,8 +293,11 @@ bool PublishManagedApiMetadata(Api api, Transport* transport)
             {
                 auto part = transport->Acquire();
                 if (!part) { published = false; break; }
-                auto bytes = static_cast<uint32_t>(std::min<size_t>(layout.size() - offset,
+                auto desired = static_cast<uint32_t>(std::min<size_t>(layout.size() - offset,
                     header->payloadCapacity - sizeof(ApiLayoutFragment)));
+                auto available = EnsureSlotPayload(part, header,
+                    static_cast<uint32_t>(sizeof(ApiLayoutFragment)) + desired);
+                auto bytes = std::min(desired, available - static_cast<uint32_t>(sizeof(ApiLayoutFragment)));
                 ApiLayoutFragment fragment{offset, static_cast<uint32_t>(layout.size())};
                 part->event = {};
                 part->event.kind = EventKind::ApiLayout;
@@ -247,7 +327,7 @@ bool PublishManagedApiMetadata(Api api, Transport* transport)
     return published;
 }
 
-uint32_t WINAPI ManagedBufferLimit(uint32_t api)
+static uint32_t WINAPI ManagedBufferLimit(uint32_t api)
 {
     uint32_t result = 0;
     AcquireSRWLockShared(&CaptureLock);
@@ -262,7 +342,8 @@ uint32_t WINAPI ManagedBufferLimit(uint32_t api)
     return result;
 }
 
-BOOL WINAPI ManagedBegin(ManagedCallState* state, uint32_t api, const uint64_t* arguments, uint32_t argumentCount,
+static BOOL WINAPI ManagedBegin(ManagedCallState* state, uint32_t api, const uint64_t* arguments,
+    uint32_t argumentCount,
     const std::byte* payload, uint32_t payloadBytes)
 {
     static_assert(sizeof(Call) <= sizeof(ManagedCallState));
@@ -278,7 +359,7 @@ BOOL WINAPI ManagedBegin(ManagedCallState* state, uint32_t api, const uint64_t* 
     return TRUE;
 }
 
-void WINAPI ManagedEnd(ManagedCallState* state, uint64_t result, uint32_t flags,
+static void WINAPI ManagedEnd(ManagedCallState* state, uint64_t result, uint32_t flags,
     const std::byte* payload, uint32_t payloadBytes)
 {
     auto savedError = GetLastError();
@@ -292,7 +373,7 @@ void WINAPI ManagedEnd(ManagedCallState* state, uint64_t result, uint32_t flags,
     SetLastError(savedError);
 }
 
-void WINAPI ManagedStatus(uint32_t state)
+static void WINAPI ManagedStatus(uint32_t state)
 {
     InterlockedExchange(&ManagedProfilerState, static_cast<LONG>(state));
     AcquireSRWLockShared(&CaptureLock);
@@ -331,5 +412,43 @@ extern "C" __declspec(dllexport) void WINAPI DetouristSetObserverContext(const D
     ParentCall = context->parentId;
     CallDepth = context->depth;
     CallApi = static_cast<Api>(context->api);
+}
+
+extern "C" __declspec(dllexport) BOOL WINAPI DetouristBindObserverThread(Detourist::ObserverThreadPointers* pointers)
+{
+    using namespace Detourist;
+    static_assert(sizeof(Api) == sizeof(uint32_t));
+    if (!pointers || !NativeThreadReady()) return FALSE;
+
+    // Guard bound TLS pointers with a pinned slot generation cleared before loader thread-detach frees TLS memory.
+    if (BoundObserverSlot &&
+        BoundObserverGenerations[BoundObserverSlot - 1].load(std::memory_order_acquire) != BoundObserverGeneration)
+    {
+        BoundObserverSlot = 0;
+        BoundObserverGeneration = 0;
+    }
+    if (!BoundObserverSlot)
+    {
+        const auto generation = NextBoundObserverGeneration.fetch_add(1, std::memory_order_relaxed);
+        const auto start = static_cast<size_t>(GetCurrentThreadId()) % BoundObserverSlotCapacity;
+        for (size_t step = 0; step < BoundObserverSlotCapacity; ++step)
+        {
+            const auto index = (start + step) % BoundObserverSlotCapacity;
+            uint64_t expected = 0;
+            if (BoundObserverGenerations[index].compare_exchange_strong(expected, generation,
+                std::memory_order_acq_rel))
+            {
+                BoundObserverSlot = static_cast<uint32_t>(index + 1);
+                BoundObserverGeneration = generation;
+                break;
+            }
+        }
+        if (!BoundObserverSlot) return FALSE;
+    }
+    *pointers = {&BoundObserverGenerations[BoundObserverSlot - 1], BoundObserverGeneration,
+        &CallIdentity, &ParentCall, &CallDepth, reinterpret_cast<uint32_t*>(&CallApi),
+        &ObserverActive, &FollowingChild, &CaptureTime, &ProcessShuttingDown,
+        &PendingEntrySlot, reinterpret_cast<void**>(&PendingEntryTransport)};
+    return TRUE;
 }
 

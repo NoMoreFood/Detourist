@@ -42,7 +42,7 @@ void CaptureCatalogValues(State& call, Slot* slot, bool leaving, std::span<const
 {
     auto header = call.transport->Header();
     auto partialNetApi = leaving && static_cast<uint32_t>(call.event.result) == ERROR_MORE_DATA &&
-        std::any_of(parameters.begin(), parameters.end(), [](const auto& parameter)
+        std::ranges::any_of(parameters, [](const auto& parameter)
     {
         return parameter.kind == ExportValueKind::NetApiRecords && (parameter.flags & ExportOutput) &&
             parameter.actualIndex;

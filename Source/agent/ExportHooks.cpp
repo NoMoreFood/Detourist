@@ -68,15 +68,15 @@ struct ExportHook
     SRWLOCK publicationLock = SRWLOCK_INIT;
 };
 std::array<std::atomic<ExportHook*>, ExportHookCapacity> ExportHooks{};
-std::array<std::atomic<ExportHook*>, ExportHookCapacity> ExportHookAddresses{};
-std::array<std::atomic<ExportHook*>, ExportHookCapacity> ComMethodHooks{};
+static std::array<std::atomic<ExportHook*>, ExportHookCapacity> ExportHookAddresses{};
+static std::array<std::atomic<ExportHook*>, ExportHookCapacity> ComMethodHooks{};
 std::unordered_map<void**, std::vector<ExportHook*>> ComMethodTables;
-SRWLOCK ComMethodLock = SRWLOCK_INIT;
-std::array<std::atomic<ExportHook*>, RpcMarshalCapacity> RpcMarshalHooks{};
-SRWLOCK RpcMarshalLock = SRWLOCK_INIT;
-uint32_t RpcMarshalCount = 0;
-uint32_t ExportHookCount = 0;
-uint32_t ComMethodCount = 0;
+static SRWLOCK ComMethodLock = SRWLOCK_INIT;
+static std::array<std::atomic<ExportHook*>, RpcMarshalCapacity> RpcMarshalHooks{};
+static SRWLOCK RpcMarshalLock = SRWLOCK_INIT;
+static uint32_t RpcMarshalCount = 0;
+static uint32_t ExportHookCount = 0;
+static uint32_t ComMethodCount = 0;
 uint32_t InstalledExportCount = 0;
 
 struct ExportEntryFrame
@@ -101,7 +101,7 @@ static_assert(offsetof(ExportEntryFrame, result) == 8 && offsetof(ExportEntryFra
 #endif
 extern "C" void ExportHookEntry();
 
-ExportHook* ExportHookFor(Api api)
+static ExportHook* ExportHookFor(Api api)
 {
     const auto marshal = static_cast<uint32_t>(api) - RpcMarshalApiStart;
     if (marshal < RpcMarshalHooks.size()) return RpcMarshalHooks[marshal].load(std::memory_order_acquire);
@@ -130,7 +130,7 @@ FARPROC ExportInteropTarget(FARPROC function)
     return function;
 }
 
-const CatalogPlan* ExportPlanFor(const CatalogView& catalog, const char* library, const char* name)
+static const CatalogPlan* ExportPlanFor(const CatalogView& catalog, const char* library, const char* name)
 {
     auto first = catalog.Plans(), last = first + catalog.Header()->exportCount;
     auto plan = std::lower_bound(first, last, name, [&](const auto& candidate, const char* value)
@@ -152,7 +152,7 @@ const CatalogPlan* ExportPlanFor(const CatalogView& catalog, const char* library
     return alias ? alias : family ? family : fallback;
 }
 
-const CatalogPlan* ExportCallPlan(Api api, const CatalogView& catalog)
+static const CatalogPlan* ExportCallPlan(Api api, const CatalogView& catalog)
 {
     auto hook = ExportHookFor(api);
     if (!hook || hook->retired.load(std::memory_order_acquire)) return nullptr;
@@ -193,7 +193,7 @@ const CatalogPlan* ExportCallPlan(Api api, const CatalogView& catalog)
     return plan && compatible(*plan) ? plan : nullptr;
 }
 
-ApiCategory ExportCallCategory(Api api, const CatalogView& catalog)
+static ApiCategory ExportCallCategory(Api api, const CatalogView& catalog)
 {
     auto hook = ExportHookFor(api);
     if (hook && hook->marshalOperation) return ApiCategory::Ipc;
@@ -265,7 +265,7 @@ bool PublishExportMetadata(Call& call)
     return published;
 }
 
-const GUID* ExportInterfaceIdentity(const CatalogView& catalog, uint16_t index)
+static const GUID* ExportInterfaceIdentity(const CatalogView& catalog, uint16_t index)
 {
     if (!index || index > catalog.Header()->interfaceCount) return nullptr;
     return &catalog.Interfaces()[index - 1].iid;
@@ -385,9 +385,9 @@ void DiscoverCatalogInterfaces(Call& call, uint64_t result, bool leaving)
 }
 
 struct ForwardedRpc { RpcDecoder decoder; uint64_t stub, format; };
-[[msvc::no_tls_guard]] constinit thread_local ForwardedRpc ForwardingRpc{};
+[[msvc::no_tls_guard]] static constinit thread_local ForwardedRpc ForwardingRpc{};
 
-void InvokeRpcArguments(RpcDecoder decoder, void* original, const uint64_t* slots, uint32_t count,
+static void InvokeRpcArguments(RpcDecoder decoder, void* original, const uint64_t* slots, uint32_t count,
     NativeCallResult* result)
 {
     const auto previous = ForwardingRpc;
@@ -397,7 +397,7 @@ void InvokeRpcArguments(RpcDecoder decoder, void* original, const uint64_t* slot
     __finally { ForwardingRpc = previous; }
 }
 
-void* DispatchRpcHook(ExportHook* hook, ExportEntryFrame* frame, void* original, uint64_t caller)
+static void* DispatchRpcHook(ExportHook* hook, ExportEntryFrame* frame, void* original, uint64_t caller)
 {
     const auto error = GetLastError();
     const auto status = NativeThreadStatus();
@@ -699,7 +699,7 @@ extern "C" void* DispatchExportHook(ExportHook* hook, ExportEntryFrame* frame)
 #endif
 }
 
-bool ExportCodeAddress(const void* address)
+static bool ExportCodeAddress(const void* address)
 {
     MEMORY_BASIC_INFORMATION region{};
     return VirtualQuery(address, &region, sizeof(region)) && region.State == MEM_COMMIT &&
@@ -810,7 +810,7 @@ bool ExportEntryPatchable(void* address)
     return true;
 }
 
-std::unordered_map<void*, uint32_t> ExportAddressCounts(HMODULE module)
+static std::unordered_map<void*, uint32_t> ExportAddressCounts(HMODULE module)
 {
     std::unordered_map<void*, uint32_t> counts;
     auto base = reinterpret_cast<const BYTE*>(module);
@@ -860,7 +860,7 @@ std::unordered_map<void*, uint32_t> ExportAddressCounts(HMODULE module)
     return counts;
 }
 
-void PrepareExportEntries(std::vector<std::unique_ptr<ExportHook>>& additions, bool callbacks = false)
+static void PrepareExportEntries(std::vector<std::unique_ptr<ExportHook>>& additions, bool callbacks = false)
 {
     // Each leaf stub selects its immutable definition; the common entry owns the unwindable frame.
     const auto stride = callbacks ? 48u : 32u;
@@ -1021,7 +1021,7 @@ void* PrepareNativeContinuation(Api api, void** original, const ExportSignature&
 }
 #endif
 
-bool GenericComProxyMethod(void* address, uint32_t slot)
+static bool GenericComProxyMethod(void* address, uint32_t slot)
 {
     HMODULE owner = nullptr;
     if (slot < IUnknownSlotCount || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
@@ -1352,7 +1352,7 @@ void AddExportHooks(std::vector<HookDefinition>& hooks, const CatalogView& catal
     }
 }
 
-void BindExportImports()
+static void BindExportImports()
 {
     if (BroadHooks) return;
     struct ImportHook { void* address; void* entry; };

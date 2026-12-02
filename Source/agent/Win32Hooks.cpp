@@ -24,7 +24,7 @@ constexpr size_t MaxImportThunks = 8192;
 constexpr size_t ImportAliasNameCapacity = 64;
 constexpr uintptr_t MaxOrdinalValue = 0xFFFF;
 
-bool SharedWin32Export(HMODULE module, FARPROC function)
+static bool SharedWin32Export(HMODULE module, FARPROC function)
 {
     HMODULE implementation = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -67,7 +67,7 @@ template<class T, bool Argument = false> constexpr bool Win32ValueSupported()
     else return sizeof(T) <= sizeof(uint64_t) && std::is_trivially_copyable_v<T>;
 }
 
-template<class Type> consteval bool Win32InterfaceOutput()
+template<class Type> static consteval bool Win32InterfaceOutput()
 {
     if constexpr (!std::is_pointer_v<Type> || !std::is_pointer_v<std::remove_pointer_t<Type>>) return false;
     else
@@ -78,7 +78,7 @@ template<class Type> consteval bool Win32InterfaceOutput()
     }
 }
 
-template<class T> uint64_t Win32Bits(const std::type_identity_t<T>& value)
+template<class T> static uint64_t Win32Bits(const std::type_identity_t<T>& value)
 {
     if constexpr (std::is_reference_v<T>) return reinterpret_cast<uint64_t>(&value);
     else if constexpr (std::is_pointer_v<T>) return reinterpret_cast<uint64_t>(value);
@@ -91,7 +91,7 @@ template<class T> uint64_t Win32Bits(const std::type_identity_t<T>& value)
     }
 }
 
-template<class T> T Win32Argument(uint64_t bits)
+template<class T> static T Win32Argument(uint64_t bits)
 {
     if constexpr (std::is_reference_v<T>) return *reinterpret_cast<std::remove_reference_t<T>*>(bits);
     else if constexpr (std::is_pointer_v<T>) return reinterpret_cast<T>(bits);
@@ -389,7 +389,7 @@ template<> struct Win32Hook<Api::AuthzReportSecurityEvent, decltype(&::AuthzRepo
     }
 };
 
-Api ImportedWin32Api(Api fallback, void* caller, std::span<const Api> aliases)
+static Api ImportedWin32Api(Api fallback, void* caller, std::span<const Api> aliases)
 {
     if (ObserverActive || !NativeThreadReady()) return fallback;
     ObserverScope observer;

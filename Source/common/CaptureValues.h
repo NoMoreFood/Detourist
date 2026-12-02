@@ -4,9 +4,13 @@
 namespace Detourist
 {
 bool ReadCaptureMemory(const void* source, void* destination, size_t bytes);
+#ifdef DETOURIST_INSTRUCTION_CLIENT
+// A launched process's single-threaded client initialization reads image data through cached windows.
+void SetInitialCaptureReads(bool active);
+#endif
 bool ReadGuardedCaptureMemory(const void* source, void* destination, size_t bytes);
 DWORD SafeDword(uint64_t pointer);
-inline uint64_t Win32ByteCount(uint64_t count, size_t elementSize)
+constexpr uint64_t Win32ByteCount(uint64_t count, size_t elementSize)
 {
     return count > UINT64_MAX / elementSize ? UINT64_MAX : count * elementSize;
 }
@@ -45,7 +49,7 @@ struct MruCaptureState
 };
 void ResetMruCapture(uint64_t identity);
 void ObserveMruCall(Api api, uint64_t identity, const Event& event, bool leaving, MruCaptureState& state);
-bool CaptureMruValues(Api api, const Event& event, const MruCaptureState& state,
+[[nodiscard]] bool CaptureMruValues(Api api, const Event& event, const MruCaptureState& state,
     Slot* slot, SharedHeader* header, bool leaving);
 
 template<class State>

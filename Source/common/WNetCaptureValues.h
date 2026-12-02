@@ -18,7 +18,7 @@ inline void CaptureWNetRecords(Slot* slot, SharedHeader* header, uint32_t parame
     uint32_t count, bool wide, uint64_t capacity = UINT64_MAX, uint32_t stringFields = 0b1111)
 {
     if (!address || !count || !capacity) return;
-    auto found = std::find_if(NetApiRecordLayouts.begin(), NetApiRecordLayouts.end(),
+    auto found = std::ranges::find_if(NetApiRecordLayouts,
         [wide](const auto& layout) { return layout.family == 14 && layout.level == static_cast<uint32_t>(wide); });
     if (found == NetApiRecordLayouts.end()) return;
     auto flags = NetApiData | ReferencedData |
@@ -33,7 +33,7 @@ inline void CaptureWNetRecords(Slot* slot, SharedHeader* header, uint32_t parame
         for (uint32_t field = 0; field < found->stringCount; ++field)
         {
             if (!(stringFields & (1u << field))) continue;
-            if (header->payloadCapacity - slot->event.payloadBytes < sizeof(Value)) return;
+            if (SlotMaxRemaining(slot, header) < sizeof(Value)) return;
             auto member = index * found->bytes + found->stringOffsets[field];
             uint64_t text = 0;
             memcpy(&text, Transport::Payload(slot) + snapshot + sizeof(Value) + member, sizeof(text));
@@ -77,7 +77,7 @@ bool CaptureWNetParameters(State& call, Slot* slot, bool leaving, std::string_vi
 
     // Retain generic scalar/string capture while replacing NETRESOURCE buffers with counted records.
     std::array<ExportParameter, MaximumArguments> adjusted{};
-    std::copy(parameters.begin(), parameters.end(), adjusted.begin());
+    std::ranges::copy(parameters, adjusted.begin());
     if (!enumerate) adjusted[input].flags = 0;
     if (enumerate || info || parent) adjusted[output].flags = 0;
     if (info) adjusted[3].flags = 0;

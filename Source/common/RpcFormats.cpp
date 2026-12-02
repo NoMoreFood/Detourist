@@ -107,7 +107,7 @@ uint32_t RpcMemorySize(uint64_t format, bool ndr64, uint32_t correlationBytes)
     return bytes;
 }
 
-bool RpcStackValue(const RpcCaptureState& state, const Event& event, uint32_t offset, uint8_t width,
+static bool RpcStackValue(const RpcCaptureState& state, const Event& event, uint32_t offset, uint8_t width,
     bool leaving, uint64_t& value)
 {
     if (offset % RpcSlotBytes || offset / RpcSlotBytes >=
@@ -124,7 +124,7 @@ bool RpcStackValue(const RpcCaptureState& state, const Event& event, uint32_t of
     return true;
 }
 
-bool RpcInteger(uint64_t bits, RpcValueType type, uint8_t width, int64_t& value)
+static bool RpcInteger(uint64_t bits, RpcValueType type, uint8_t width, int64_t& value)
 {
     if (!width || width > 8 || type == RpcValueType::Float32 || type == RpcValueType::Float64) return false;
     if (width < 8)
@@ -138,7 +138,7 @@ bool RpcInteger(uint64_t bits, RpcValueType type, uint8_t width, int64_t& value)
     return true;
 }
 
-bool RpcVariable(const RpcCaptureState& state, const Event& event, bool leaving, bool ndr64,
+static bool RpcVariable(const RpcCaptureState& state, const Event& event, bool leaving, bool ndr64,
     uint8_t code, int32_t offset, uint64_t base, int64_t& value)
 {
     uint8_t width = 0;
@@ -155,7 +155,7 @@ bool RpcVariable(const RpcCaptureState& state, const Event& event, bool leaving,
     return RpcInteger(bits, type, width, value);
 }
 
-bool RpcArithmetic(uint8_t operation, int64_t left, int64_t right, int64_t& value)
+static bool RpcArithmetic(uint8_t operation, int64_t left, int64_t right, int64_t& value)
 {
     switch (operation)
     {
@@ -194,7 +194,7 @@ bool RpcArithmetic(uint8_t operation, int64_t left, int64_t right, int64_t& valu
     return true;
 }
 
-bool RpcExpression(const RpcCaptureState& state, const Event& event, uint64_t& format, bool leaving,
+static bool RpcExpression(const RpcCaptureState& state, const Event& event, uint64_t& format, bool leaving,
     bool ndr64, uint64_t base, int64_t& value, uint32_t& budget, uint32_t depth = 0, bool evaluate = true)
 {
     if (depth >= RpcMaxExpressionDepth || !budget--) return false;
@@ -276,7 +276,7 @@ bool RpcExpression(const RpcCaptureState& state, const Event& event, uint64_t& f
     }
 }
 
-bool RpcCorrelation32(const RpcCaptureState& state, const Event& event, uint64_t format, bool leaving,
+static bool RpcCorrelation32(const RpcCaptureState& state, const Event& event, uint64_t format, bool leaving,
     uint64_t& count, uint64_t memory, uint64_t container)
 {
     uint8_t data[4]{};
@@ -320,7 +320,7 @@ bool RpcCorrelation32(const RpcCaptureState& state, const Event& event, uint64_t
     return true;
 }
 
-bool RpcCorrelation64(const RpcCaptureState& state, const Event& event, uint64_t format, bool leaving,
+static bool RpcCorrelation64(const RpcCaptureState& state, const Event& event, uint64_t format, bool leaving,
     uint64_t& count, uint64_t container)
 {
     uint32_t flags = 0, budget = RpcMaxExpressionBudget;

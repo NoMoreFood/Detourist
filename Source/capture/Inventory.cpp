@@ -30,7 +30,7 @@ std::vector<ProcessInfo> Processes()
             result.push_back(std::move(item));
         } while (Process32NextW(snapshot.get(), &entry));
     }
-    std::sort(result.begin(), result.end(), [](const auto& left, const auto& right)
+    std::ranges::sort(result, [](const auto& left, const auto& right)
     {
         return _wcsicmp(left.name.c_str(), right.name.c_str()) < 0;
     });

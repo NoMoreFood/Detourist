@@ -16,7 +16,7 @@ struct DetouristTransactionAllocation
     inline static Block* blocks = nullptr;
     inline static std::size_t outstanding = 0;
 
-    static void* Allocate(Block*& head, std::size_t& count, std::size_t size) noexcept
+    [[nodiscard]] static void* Allocate(Block*& head, std::size_t& count, std::size_t size) noexcept
     {
         // Transaction nodes share pages until the last node is released on commit or abort.
         constexpr std::size_t capacity = 65536, alignment = alignof(std::max_align_t);
@@ -77,7 +77,7 @@ public:
     static constexpr unsigned MaxSuspendPasses = 256;
     static constexpr unsigned MaxSnapshotAttempts = 16;
 
-    static bool Terminated(HANDLE thread)
+    [[nodiscard]] static bool Terminated(HANDLE thread)
     {
         // Termination can prohibit suspension before the thread handle becomes signaled.
         ULONG terminated = 0;

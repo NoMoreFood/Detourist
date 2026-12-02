@@ -6,10 +6,17 @@
 #include <algorithm>
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;
+extern "C" __declspec(dllexport) volatile LONG64 DetouristStackImageEpoch = 1;
 
 namespace Detourist
 {
+void InvalidateStackImageCache() noexcept
+{
+    InterlockedIncrement64(&DetouristStackImageEpoch);
+}
+
 constexpr uint32_t MaxWalkDepth = MaximumStack * 3;
+constexpr size_t CachedStackImageCount = 32;
 #ifdef _WIN64
 constexpr size_t DynamicStackTableCapacity = 256;
 constexpr size_t CallbackStackFunctionCapacity = 512;
@@ -38,35 +45,36 @@ struct CallbackStackFunction
     uint64_t base;
     RUNTIME_FUNCTION function;
 };
-DynamicStackTable DynamicStackTables[DynamicStackTableCapacity]{};
-CallbackStackFunction CallbackStackFunctions[CallbackStackFunctionCapacity]{};
-uint32_t NextCallbackStackFunction = 0;
-volatile LONG64 DynamicStackGeneration = 0;
-SRWLOCK DynamicStackLock = SRWLOCK_INIT;
-[[msvc::no_tls_guard]] constinit thread_local bool RetiringDynamicStack = false;
-decltype(&RtlLookupFunctionEntry) OriginalRtlLookupFunctionEntry = &RtlLookupFunctionEntry;
-bool ReadStackMemory(const void* source, void* destination, size_t bytes);
-decltype(&RtlAddFunctionTable) OriginalRtlAddFunctionTable = &RtlAddFunctionTable;
-decltype(&RtlDeleteFunctionTable) OriginalRtlDeleteFunctionTable = &RtlDeleteFunctionTable;
-decltype(&RtlAddGrowableFunctionTable) OriginalRtlAddGrowableFunctionTable = &RtlAddGrowableFunctionTable;
-decltype(&RtlGrowFunctionTable) OriginalRtlGrowFunctionTable = &RtlGrowFunctionTable;
-decltype(&RtlDeleteGrowableFunctionTable) OriginalRtlDeleteGrowableFunctionTable = &RtlDeleteGrowableFunctionTable;
+static DynamicStackTable DynamicStackTables[DynamicStackTableCapacity]{};
+static CallbackStackFunction CallbackStackFunctions[CallbackStackFunctionCapacity]{};
+static uint32_t NextCallbackStackFunction = 0;
+static volatile LONG64 DynamicStackGeneration = 0;
+static SRWLOCK DynamicStackLock = SRWLOCK_INIT;
+[[msvc::no_tls_guard]] static constinit thread_local bool RetiringDynamicStack = false;
+static decltype(&RtlLookupFunctionEntry) OriginalRtlLookupFunctionEntry = &RtlLookupFunctionEntry;
+static bool ReadStackMemory(const void* source, void* destination, size_t bytes);
+static decltype(&RtlAddFunctionTable) OriginalRtlAddFunctionTable = &RtlAddFunctionTable;
+static decltype(&RtlDeleteFunctionTable) OriginalRtlDeleteFunctionTable = &RtlDeleteFunctionTable;
+static decltype(&RtlAddGrowableFunctionTable) OriginalRtlAddGrowableFunctionTable = &RtlAddGrowableFunctionTable;
+static decltype(&RtlGrowFunctionTable) OriginalRtlGrowFunctionTable = &RtlGrowFunctionTable;
+static decltype(&RtlDeleteGrowableFunctionTable) OriginalRtlDeleteGrowableFunctionTable =
+    &RtlDeleteGrowableFunctionTable;
 
-void RegisterStackTable(DynamicStackTable table)
+static void RegisterStackTable(DynamicStackTable table)
 {
     AcquireSRWLockExclusive(&DynamicStackLock);
-    auto entry = std::find_if(std::begin(DynamicStackTables), std::end(DynamicStackTables), [&](const auto& value)
+    auto entry = std::ranges::find_if(DynamicStackTables, [&](const auto& value)
     {
         return value.key == table.key && value.growable == table.growable;
     });
     if (entry == std::end(DynamicStackTables))
-        entry = std::find_if(std::begin(DynamicStackTables), std::end(DynamicStackTables),
+        entry = std::ranges::find_if(DynamicStackTables,
             [](const auto& value) { return !value.key; });
     if (entry != std::end(DynamicStackTables)) *entry = table;
     ReleaseSRWLockExclusive(&DynamicStackLock);
 }
 
-void RetireStackTable(void* key, bool growable)
+static void RetireStackTable(void* key, bool growable)
 {
     // Wait for active walks before the application can free its registered metadata.
     InterlockedIncrement64(&DynamicStackGeneration);
@@ -77,14 +85,14 @@ void RetireStackTable(void* key, bool growable)
             if (entry.key == key) entry = {};
 }
 
-BOOLEAN NTAPI HookRtlAddFunctionTable(PRUNTIME_FUNCTION functions, DWORD count, DWORD64 base)
+static BOOLEAN NTAPI HookRtlAddFunctionTable(PRUNTIME_FUNCTION functions, DWORD count, DWORD64 base)
 {
     const auto result = OriginalRtlAddFunctionTable(functions, count, base);
     if (result) RegisterStackTable({functions, functions, base, count, UINT32_MAX, false});
     return result;
 }
 
-BOOLEAN NTAPI HookRtlDeleteFunctionTable(PRUNTIME_FUNCTION functions)
+static BOOLEAN NTAPI HookRtlDeleteFunctionTable(PRUNTIME_FUNCTION functions)
 {
     // Native deletion can re-enter a table-deletion hook while this thread already owns the retirement lock.
     const bool nested = RetiringDynamicStack;
@@ -104,7 +112,7 @@ BOOLEAN NTAPI HookRtlDeleteFunctionTable(PRUNTIME_FUNCTION functions)
     return result;
 }
 
-DWORD NTAPI HookRtlAddGrowableFunctionTable(void** handle, PRUNTIME_FUNCTION functions,
+static DWORD NTAPI HookRtlAddGrowableFunctionTable(void** handle, PRUNTIME_FUNCTION functions,
     DWORD count, DWORD maximum, ULONG_PTR base, ULONG_PTR end)
 {
     const auto result = OriginalRtlAddGrowableFunctionTable(handle, functions, count, maximum, base, end);
@@ -115,7 +123,7 @@ DWORD NTAPI HookRtlAddGrowableFunctionTable(void** handle, PRUNTIME_FUNCTION fun
     return result;
 }
 
-void NTAPI HookRtlGrowFunctionTable(void* handle, DWORD count)
+static void NTAPI HookRtlGrowFunctionTable(void* handle, DWORD count)
 {
     OriginalRtlGrowFunctionTable(handle, count);
     AcquireSRWLockExclusive(&DynamicStackLock);
@@ -124,7 +132,7 @@ void NTAPI HookRtlGrowFunctionTable(void* handle, DWORD count)
     ReleaseSRWLockExclusive(&DynamicStackLock);
 }
 
-void NTAPI HookRtlDeleteGrowableFunctionTable(void* handle)
+static void NTAPI HookRtlDeleteGrowableFunctionTable(void* handle)
 {
     const bool nested = RetiringDynamicStack;
     if (!nested) AcquireSRWLockExclusive(&DynamicStackLock);
@@ -141,7 +149,7 @@ void NTAPI HookRtlDeleteGrowableFunctionTable(void* handle)
     }
 }
 
-PRUNTIME_FUNCTION NTAPI HookRtlLookupFunctionEntry(DWORD64 pc, PDWORD64 image, PUNWIND_HISTORY_TABLE history)
+static PRUNTIME_FUNCTION NTAPI HookRtlLookupFunctionEntry(DWORD64 pc, PDWORD64 image, PUNWIND_HISTORY_TABLE history)
 {
     const auto generation = InterlockedCompareExchange64(&DynamicStackGeneration, 0, 0);
     const auto result = OriginalRtlLookupFunctionEntry(pc, image, history);
@@ -183,7 +191,7 @@ PRUNTIME_FUNCTION NTAPI HookRtlLookupFunctionEntry(DWORD64 pc, PDWORD64 image, P
                         entry.function.BeginAddress < function.EndAddress)) entry = {};
             if (valid)
             {
-                auto slot = std::find_if(std::begin(CallbackStackFunctions), std::end(CallbackStackFunctions),
+                auto slot = std::ranges::find_if(CallbackStackFunctions,
                     [](const auto& entry) { return !entry.key; });
                 if (slot == std::end(CallbackStackFunctions))
                     slot = &CallbackStackFunctions[NextCallbackStackFunction++ % std::size(CallbackStackFunctions)];
@@ -226,12 +234,12 @@ void AddStackHooks(std::vector<HookDefinition>& hooks)
 #undef STACK_HOOK
 }
 
-bool ReadStackMemory(const void* source, void* destination, size_t bytes)
+static bool ReadStackMemory(const void* source, void* destination, size_t bytes)
 {
     return ReadGuardedCaptureMemory(source, destination, bytes);
 }
 
-bool ReadStackImage(uint64_t pc, uint64_t& base, uint32_t& bytes, IMAGE_DATA_DIRECTORY& functions,
+static bool ReadStackImage(uint64_t pc, uint64_t& base, uint32_t& bytes, IMAGE_DATA_DIRECTORY& functions,
     MEMORY_BASIC_INFORMATION& region)
 {
     if (pc - reinterpret_cast<uint64_t>(region.BaseAddress) >= region.RegionSize)
@@ -266,9 +274,10 @@ bool ReadStackImage(uint64_t pc, uint64_t& base, uint32_t& bytes, IMAGE_DATA_DIR
         functions.Size % sizeof(RUNTIME_FUNCTION) == 0;
 }
 
-bool StackFunction(uint64_t pc, uint64_t base, uint32_t bytes, uint64_t functions, uint32_t count,
-    RUNTIME_FUNCTION& function, bool& leaf, bool guarded = false, bool unordered = false)
+static bool StackFunction(uint64_t pc, uint64_t base, uint32_t bytes, uint64_t functions, uint32_t count,
+    RUNTIME_FUNCTION& function, bool& leaf, bool guarded = false, bool unordered = false, bool* pureRspOut = nullptr)
 {
+    if (pureRspOut) *pureRspOut = true;
     auto read = [guarded](const void* source, void* destination, size_t length)
     {
         return guarded ? ReadStackMemory(source, destination, length) : ReadCaptureMemory(source, destination, length);
@@ -331,13 +340,29 @@ bool StackFunction(uint64_t pc, uint64_t base, uint32_t bytes, uint64_t function
         uint8_t header[4]{};
         if (!read(reinterpret_cast<void*>(base + unwind), header, sizeof(header)) ||
             (header[0] & 7) < 1 || (header[0] & 7) > 2) return false;
+        if (pureRspOut && (header[3] & 0x0Fu)) *pureRspOut = false;
         const auto tail = uint64_t{unwind} + 4 + ((header[2] + 1u) & ~1u) * 2;
         if (tail > bytes) return false;
-        if (guarded)
+        const auto codeBytes = static_cast<size_t>(tail - unwind - 4);
+        if (guarded || (pureRspOut && *pureRspOut && codeBytes))
         {
             uint8_t codes[MaxUnwindCodeBytes];
-            if (!read(reinterpret_cast<void*>(base + unwind + 4), codes,
-                static_cast<size_t>(tail - unwind - 4))) return false;
+            if (!read(reinterpret_cast<void*>(base + unwind + 4), codes, codeBytes))
+            {
+                if (guarded) return false;
+                if (pureRspOut) *pureRspOut = false;
+            }
+            else if (pureRspOut && *pureRspOut)
+            {
+                for (uint32_t codeIndex = 0; codeIndex < header[2]; ++codeIndex)
+                {
+                    const auto op = codes[codeIndex * 2 + 1] & 0x0Fu;
+                    if (op == 3 || op == 10) { *pureRspOut = false; break; }
+                    if (op == 1) codeIndex += (codes[codeIndex * 2 + 1] >> 4) ? 2u : 1u;
+                    else if (op == 4 || op == 8) ++codeIndex;
+                    else if (op == 5 || op == 9) codeIndex += 2u;
+                }
+            }
         }
         if (!(header[0] >> 3 & UNW_FLAG_CHAININFO)) return true;
         RUNTIME_FUNCTION chained{};
@@ -350,7 +375,7 @@ bool StackFunction(uint64_t pc, uint64_t base, uint32_t bytes, uint64_t function
     return false;
 }
 
-bool UnwindStackTable(CONTEXT& context, const DynamicStackTable& table)
+static bool UnwindStackTable(CONTEXT& context, const DynamicStackTable& table)
 {
     if (!table.key || context.Rip < table.base || context.Rip - table.base >= table.bytes) return false;
     RUNTIME_FUNCTION function{};
@@ -364,7 +389,7 @@ bool UnwindStackTable(CONTEXT& context, const DynamicStackTable& table)
     return true;
 }
 
-bool UnwindDynamicStack(CONTEXT& context)
+static bool UnwindDynamicStack(CONTEXT& context)
 {
     if (!TryAcquireSRWLockShared(&DynamicStackLock)) return false;
     bool unwound = false;
@@ -414,45 +439,174 @@ bool UnwindDynamicStack(CONTEXT& context)
     return unwound;
 }
 
-uint32_t WalkStaticStack(CONTEXT context, uint64_t caller, uint64_t* frames, uint32_t limit, uint32_t& flags)
+constexpr size_t CachedStackFunctionCount = 256;
+struct StackImage
 {
-    struct StackImage
-    {
-        uint64_t base = 0;
-        uint32_t bytes = 0;
-        IMAGE_DATA_DIRECTORY functions{};
-        MEMORY_BASIC_INFORMATION region{};
-    } images[StackImageCacheSize];
-    uint32_t count = 0, nextImage = 0;
+    uint64_t base = 0;
+    uint32_t bytes = 0;
+    IMAGE_DATA_DIRECTORY functions{};
+    MEMORY_BASIC_INFORMATION region{};
+};
+struct CachedStackFunction
+{
+    uint64_t pc = 0;
+    uint64_t base = 0;
+    RUNTIME_FUNCTION function{};
+    bool leaf = false;
+    bool pureRsp = false;
+};
+struct CachedWalkFrame
+{
+    uint64_t rip = 0;
+    uint64_t rsp = 0;
+    uint64_t nextRip = 0;
+    uint64_t nextRsp = 0;
+    bool pureRsp = false;
+    bool pureTail = false;
+};
+struct ThreadStackCache
+{
+    LONG64 epoch = 0;
+    void* tibStackBase = nullptr;
     MEMORY_BASIC_INFORMATION stack{};
-    if (!VirtualQuery(reinterpret_cast<void*>(context.Rsp), &stack, sizeof(stack)) ||
-        stack.State != MEM_COMMIT || stack.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return 0;
+    StackImage images[CachedStackImageCount]{};
+    uint32_t nextImage = 0;
+    CachedStackFunction functions[CachedStackFunctionCount]{};
+    CachedWalkFrame walk[MaximumStack]{};
+    uint32_t walkCount = 0;
+};
+[[msvc::no_tls_guard]] static constinit thread_local ThreadStackCache CachedStackState{};
+
+static uint32_t WalkStaticStack(CONTEXT context, uint64_t caller, uint64_t* frames, uint32_t limit, uint32_t& flags)
+{
+    // Reuse validated image unwind directories, function entries, and verified pure-RSP stack suffixes.
+    const auto currentEpoch = ActiveTransport ? ReadShared64(DetouristStackImageEpoch) : 0;
+    if (currentEpoch && CachedStackState.epoch != currentEpoch)
+    {
+        CachedStackState = {};
+        CachedStackState.epoch = currentEpoch;
+    }
+    StackImage images[StackImageCacheSize];
+    uint32_t count = 0, nextImage = 0;
+    const auto& tib = NtCurrentTeb()->NtTib;
+    const bool tebStack = currentEpoch != 0 &&
+        context.Rsp >= reinterpret_cast<uint64_t>(tib.StackLimit) &&
+        context.Rsp < reinterpret_cast<uint64_t>(tib.StackBase);
+    MEMORY_BASIC_INFORMATION stack{};
+    if (tebStack && CachedStackState.tibStackBase == tib.StackBase &&
+        context.Rsp - reinterpret_cast<uint64_t>(CachedStackState.stack.BaseAddress) <
+            CachedStackState.stack.RegionSize)
+        stack = CachedStackState.stack;
+    else
+    {
+        if (!VirtualQuery(reinterpret_cast<void*>(context.Rsp), &stack, sizeof(stack)) ||
+            stack.State != MEM_COMMIT || stack.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return 0;
+        if (tebStack)
+        {
+            CachedStackState.tibStackBase = tib.StackBase;
+            CachedStackState.stack = stack;
+            CachedStackState.walkCount = 0;
+        }
+    }
     const auto allocation = stack.AllocationBase;
     bool recording = !caller;
+    bool canCacheWalk = currentEpoch != 0 && tebStack;
+    bool reusedSuffix = false;
+    uint32_t matchedSuffix = 0;
+    CachedWalkFrame currentWalk[MaximumStack];
+    uint32_t currentWalkCount = 0;
     __try
     {
         for (uint32_t depth = 0; context.Rip && depth < MaxWalkDepth; ++depth)
         {
-            // Reuse visited image regions within this walk without retaining mappings across application calls.
-            auto cached = std::find_if(std::begin(images), std::end(images), [&](const auto& entry)
-            { return context.Rip - reinterpret_cast<uint64_t>(entry.region.BaseAddress) < entry.region.RegionSize; });
-            if (cached == std::end(images)) cached = &images[nextImage++ % std::size(images)];
-            if (!ReadStackImage(context.Rip, cached->base, cached->bytes, cached->functions, cached->region))
-            { flags |= Truncated; break; }
+            recording |= context.Rip == caller;
+            if (recording && canCacheWalk && !flags && CachedStackState.walkCount > 0)
+            {
+                const auto topNextRsp = CachedStackState.walk[CachedStackState.walkCount - 1].nextRsp;
+                if (topNextRsp >= context.Rsp + sizeof(uint64_t) &&
+                    topNextRsp <= reinterpret_cast<uint64_t>(tib.StackBase) &&
+                    topNextRsp - sizeof(uint64_t) - reinterpret_cast<uint64_t>(stack.BaseAddress) < stack.RegionSize)
+                {
+                    for (uint32_t match = 0; match < CachedStackState.walkCount; ++match)
+                    {
+                        const auto& entry = CachedStackState.walk[match];
+                        if (!entry.pureTail || entry.rip != context.Rip || entry.rsp != context.Rsp) continue;
+                        bool verified = true;
+                        for (uint32_t verify = match; verify < CachedStackState.walkCount; ++verify)
+                        {
+                            const auto& step = CachedStackState.walk[verify];
+                            const auto slotAddr = reinterpret_cast<const uint64_t*>(step.nextRsp - sizeof(uint64_t));
+                            if (*slotAddr != step.nextRip) { verified = false; break; }
+                        }
+                        if (!verified) break;
+                        for (uint32_t copy = match; copy < CachedStackState.walkCount; ++copy)
+                        {
+                            if (count == limit) { flags |= Truncated; break; }
+                            frames[count++] = CachedStackState.walk[copy].rip;
+                        }
+                        reusedSuffix = true;
+                        matchedSuffix = match;
+                        break;
+                    }
+                    if (reusedSuffix) break;
+                }
+            }
+            StackImage* cached = nullptr;
+            if (currentEpoch)
+            {
+                auto hit = std::ranges::find_if(CachedStackState.images,
+                    [&](const auto& entry)
+                {
+                    return entry.base && context.Rip - entry.base < entry.bytes &&
+                        context.Rip - reinterpret_cast<uint64_t>(entry.region.BaseAddress) < entry.region.RegionSize;
+                });
+                if (hit != std::end(CachedStackState.images)) cached = hit;
+            }
+            if (!cached)
+            {
+                auto local = std::ranges::find_if(images, [&](const auto& entry)
+                {
+                    return context.Rip - reinterpret_cast<uint64_t>(entry.region.BaseAddress) <
+                        entry.region.RegionSize;
+                });
+                cached = local != std::end(images) ? local : &images[nextImage++ % std::size(images)];
+                if (!ReadStackImage(context.Rip, cached->base, cached->bytes, cached->functions, cached->region))
+                { flags |= Truncated; break; }
+                if (currentEpoch && cached->base)
+                    CachedStackState.images[CachedStackState.nextImage++ % std::size(CachedStackState.images)] =
+                        *cached;
+            }
             const auto image = cached->base;
             const auto& functions = cached->functions;
-            recording |= context.Rip == caller;
             if (recording)
             {
                 if (count == limit) { flags |= Truncated; break; }
                 frames[count++] = context.Rip;
             }
+            const auto stepRip = context.Rip;
             const auto previous = context.Rsp;
             RUNTIME_FUNCTION function{};
             bool leaf = false;
-            if (image && !StackFunction(context.Rip, image, cached->bytes, image + functions.VirtualAddress,
-                functions.Size / static_cast<uint32_t>(sizeof(RUNTIME_FUNCTION)), function, leaf))
-            { flags |= Truncated; break; }
+            bool pureRsp = false;
+            if (image)
+            {
+                auto* funcSlot = currentEpoch ?
+                    &CachedStackState.functions[(stepRip >> 2) & (CachedStackFunctionCount - 1)] : nullptr;
+                if (funcSlot && funcSlot->pc == stepRip && funcSlot->base == image)
+                {
+                    function = funcSlot->function;
+                    leaf = funcSlot->leaf;
+                    pureRsp = funcSlot->pureRsp;
+                }
+                else
+                {
+                    if (!StackFunction(stepRip, image, cached->bytes, image + functions.VirtualAddress,
+                        functions.Size / static_cast<uint32_t>(sizeof(RUNTIME_FUNCTION)), function, leaf,
+                        false, false, &pureRsp))
+                    { flags |= Truncated; break; }
+                    if (funcSlot) *funcSlot = {stepRip, image, function, leaf, pureRsp};
+                }
+            }
             if (!image)
             {
                 if (!UnwindDynamicStack(context)) { flags |= Truncated; break; }
@@ -470,14 +624,58 @@ uint32_t WalkStaticStack(CONTEXT context, uint64_t caller, uint64_t* frames, uin
                 RtlVirtualUnwind(UNW_FLAG_NHANDLER, image, context.Rip, &function, &context,
                     &handler, &establisher, nullptr);
             }
+            if (recording && canCacheWalk)
+            {
+                if (context.Rsp > previous && currentWalkCount < MaximumStack)
+                {
+                    uint64_t slotValue = UINT64_MAX;
+                    const bool stepPure = image != 0 && pureRsp &&
+                        ReadCaptureMemory(reinterpret_cast<const void*>(context.Rsp - sizeof(uint64_t)),
+                            &slotValue, sizeof(slotValue)) && slotValue == context.Rip;
+                    currentWalk[currentWalkCount++] = {stepRip, previous, context.Rip, context.Rsp, stepPure, false};
+                }
+                else canCacheWalk = false;
+            }
             if (!context.Rip) break;
-            if (context.Rsp <= previous ||
-                (context.Rsp - reinterpret_cast<uint64_t>(stack.BaseAddress) >= stack.RegionSize &&
-                !VirtualQuery(reinterpret_cast<void*>(context.Rsp), &stack, sizeof(stack))) ||
-                stack.State != MEM_COMMIT || stack.AllocationBase != allocation ||
+            if (context.Rsp <= previous) { flags |= Truncated; break; }
+            if (context.Rsp - reinterpret_cast<uint64_t>(stack.BaseAddress) >= stack.RegionSize)
+            {
+                if (!VirtualQuery(reinterpret_cast<void*>(context.Rsp), &stack, sizeof(stack)))
+                { flags |= Truncated; break; }
+                if (tebStack && stack.State == MEM_COMMIT && stack.AllocationBase == allocation &&
+                    !(stack.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+                    context.Rsp < reinterpret_cast<uint64_t>(tib.StackBase))
+                    CachedStackState.stack = stack;
+            }
+            if (stack.State != MEM_COMMIT || stack.AllocationBase != allocation ||
                 stack.Protect & (PAGE_GUARD | PAGE_NOACCESS))
             { flags |= Truncated; break; }
             if (depth + 1 == MaxWalkDepth) flags |= Truncated;
+        }
+        if (canCacheWalk && !flags)
+        {
+            if (reusedSuffix && matchedSuffix > 0 &&
+                currentWalkCount + (CachedStackState.walkCount - matchedSuffix) <= MaximumStack)
+            {
+                const auto tailCount = CachedStackState.walkCount - matchedSuffix;
+                memmove(&CachedStackState.walk[currentWalkCount], &CachedStackState.walk[matchedSuffix],
+                    tailCount * sizeof(CachedWalkFrame));
+                if (currentWalkCount)
+                    memcpy(CachedStackState.walk, currentWalk, currentWalkCount * sizeof(CachedWalkFrame));
+                CachedStackState.walkCount = currentWalkCount + tailCount;
+            }
+            else if (!reusedSuffix && !context.Rip && currentWalkCount > 0)
+            {
+                memcpy(CachedStackState.walk, currentWalk, currentWalkCount * sizeof(CachedWalkFrame));
+                CachedStackState.walkCount = currentWalkCount;
+            }
+            else if (!reusedSuffix) CachedStackState.walkCount = 0;
+            bool tailPure = true;
+            for (uint32_t index = CachedStackState.walkCount; index-- > 0;)
+            {
+                tailPure = tailPure && CachedStackState.walk[index].pureRsp;
+                CachedStackState.walk[index].pureTail = tailPure;
+            }
         }
     }
     __except (EXCEPTION_EXECUTE_HANDLER) { flags |= Truncated | Unreadable; }
@@ -485,16 +683,48 @@ uint32_t WalkStaticStack(CONTEXT context, uint64_t caller, uint64_t* frames, uin
 }
 
 #else
+struct ThreadStackCache
+{
+    LONG64 epoch = 0;
+    void* tibStackBase = nullptr;
+    MEMORY_BASIC_INFORMATION stack{};
+    MEMORY_BASIC_INFORMATION images[CachedStackImageCount]{};
+    uint32_t nextImage = 0;
+};
+[[msvc::no_tls_guard]] static constinit thread_local ThreadStackCache CachedStackState{};
+
 void AddStackHooks(std::vector<HookDefinition>&) {}
 bool IsStackHook(void*) { return false; }
 
-uint32_t WalkStaticStack(CONTEXT context, uint64_t caller, uint64_t* frames, uint32_t limit, uint32_t& flags)
+static uint32_t WalkStaticStack(CONTEXT context, uint64_t caller, uint64_t* frames, uint32_t limit, uint32_t& flags)
 {
+    const auto currentEpoch = ActiveTransport ? ReadShared64(DetouristStackImageEpoch) : 0;
+    if (currentEpoch && CachedStackState.epoch != currentEpoch)
+    {
+        CachedStackState = {};
+        CachedStackState.epoch = currentEpoch;
+    }
     uint32_t count = 0;
     auto frame = uintptr_t{context.Ebp};
+    const auto& tib = NtCurrentTeb()->NtTib;
+    const auto esp = uintptr_t{context.Esp};
+    const bool tebStack = currentEpoch != 0 &&
+        esp >= reinterpret_cast<uintptr_t>(tib.StackLimit) &&
+        esp < reinterpret_cast<uintptr_t>(tib.StackBase);
     MEMORY_BASIC_INFORMATION stack{};
-    if (!VirtualQuery(reinterpret_cast<void*>(context.Esp), &stack, sizeof(stack)) ||
-        stack.State != MEM_COMMIT || stack.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return 0;
+    if (tebStack && CachedStackState.tibStackBase == tib.StackBase &&
+        esp - reinterpret_cast<uintptr_t>(CachedStackState.stack.BaseAddress) < CachedStackState.stack.RegionSize)
+        stack = CachedStackState.stack;
+    else
+    {
+        if (!VirtualQuery(reinterpret_cast<void*>(esp), &stack, sizeof(stack)) ||
+            stack.State != MEM_COMMIT || stack.Protect & (PAGE_GUARD | PAGE_NOACCESS)) return 0;
+        if (tebStack)
+        {
+            CachedStackState.tibStackBase = tib.StackBase;
+            CachedStackState.stack = stack;
+        }
+    }
     const auto allocation = stack.AllocationBase;
     bool recording = !caller;
     auto pc = uintptr_t{context.Eip};
@@ -503,10 +733,29 @@ uint32_t WalkStaticStack(CONTEXT context, uint64_t caller, uint64_t* frames, uin
     // Frame-pointer chains stop at omitted frames, other stack allocations and unreadable memory.
     for (uint32_t depth = 0; pc && depth < MaxWalkDepth; ++depth)
     {
-        if ((pc - reinterpret_cast<uintptr_t>(code.BaseAddress) >= code.RegionSize &&
-            !VirtualQuery(reinterpret_cast<void*>(pc), &code, sizeof(code))) || code.State != MEM_COMMIT ||
-            code.Protect & (PAGE_GUARD | PAGE_NOACCESS) || !(code.Protect &
-                (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) break;
+        if (pc - reinterpret_cast<uintptr_t>(code.BaseAddress) >= code.RegionSize)
+        {
+            const MEMORY_BASIC_INFORMATION* hit = nullptr;
+            if (currentEpoch)
+            {
+                auto found = std::ranges::find_if(CachedStackState.images,
+                    [&](const auto& entry)
+                {
+                    return entry.Type == MEM_IMAGE &&
+                        pc - reinterpret_cast<uintptr_t>(entry.BaseAddress) < entry.RegionSize;
+                });
+                if (found != std::end(CachedStackState.images)) hit = found;
+            }
+            if (hit) code = *hit;
+            else
+            {
+                if (!VirtualQuery(reinterpret_cast<void*>(pc), &code, sizeof(code)) || code.State != MEM_COMMIT ||
+                    code.Protect & (PAGE_GUARD | PAGE_NOACCESS) || !(code.Protect &
+                        (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY))) break;
+                if (currentEpoch && code.Type == MEM_IMAGE)
+                    CachedStackState.images[CachedStackState.nextImage++ % std::size(CachedStackState.images)] = code;
+            }
+        }
         recording |= pc == caller;
         if (recording)
         {
@@ -514,12 +763,18 @@ uint32_t WalkStaticStack(CONTEXT context, uint64_t caller, uint64_t* frames, uin
             frames[count++] = pc;
         }
         if (code.Type != MEM_IMAGE) break;
-        if (frame < context.Esp || frame % sizeof(uintptr_t) ||
-            (frame - reinterpret_cast<uintptr_t>(stack.BaseAddress) >= stack.RegionSize &&
-            !VirtualQuery(reinterpret_cast<void*>(frame), &stack, sizeof(stack))) || stack.State != MEM_COMMIT ||
-            stack.AllocationBase != allocation || stack.Protect & (PAGE_GUARD | PAGE_NOACCESS) ||
-            stack.RegionSize < sizeof(uintptr_t) * 2 || frame - reinterpret_cast<uintptr_t>(stack.BaseAddress) >
-                stack.RegionSize - sizeof(uintptr_t) * 2) break;
+        if (frame < context.Esp || frame % sizeof(uintptr_t)) break;
+        if (frame - reinterpret_cast<uintptr_t>(stack.BaseAddress) >= stack.RegionSize)
+        {
+            if (!VirtualQuery(reinterpret_cast<void*>(frame), &stack, sizeof(stack))) break;
+            if (tebStack && stack.State == MEM_COMMIT && stack.AllocationBase == allocation &&
+                !(stack.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+                frame < reinterpret_cast<uintptr_t>(tib.StackBase))
+                CachedStackState.stack = stack;
+        }
+        if (stack.State != MEM_COMMIT || stack.AllocationBase != allocation ||
+            stack.Protect & (PAGE_GUARD | PAGE_NOACCESS) || stack.RegionSize < sizeof(uintptr_t) * 2 ||
+            frame - reinterpret_cast<uintptr_t>(stack.BaseAddress) > stack.RegionSize - sizeof(uintptr_t) * 2) break;
         uintptr_t next[2]{};
         if (!ReadCaptureMemory(reinterpret_cast<void*>(frame), next, sizeof(next)) || next[0] <= frame) break;
         context.Esp = static_cast<DWORD>(frame + sizeof(next));

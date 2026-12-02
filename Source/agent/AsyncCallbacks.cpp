@@ -19,9 +19,9 @@ struct alignas(16) AsyncCallback
     uint64_t typeHash, padding;
     unsigned char code[AsyncCallbackCodeBytes];
 };
-SRWLOCK AsyncCallbackLock = SRWLOCK_INIT;
+static SRWLOCK AsyncCallbackLock = SRWLOCK_INIT;
 AsyncCallback* AsyncCallbacks = nullptr;
-uint32_t AsyncCallbackCount = 0;
+static uint32_t AsyncCallbackCount = 0;
 extern "C" void AsyncCallbackGateway();
 
 extern "C" __declspec(dllexport) uint64_t WINAPI DetouristAsyncCallback(uint64_t identity,

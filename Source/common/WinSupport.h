@@ -14,7 +14,7 @@ class Handle
 public:
     Handle() = default;
     explicit Handle(HANDLE value) : value_(value) {}
-    ~Handle() { reset(); }
+    ~Handle() noexcept { reset(); }
     Handle(const Handle&) = delete;
     Handle& operator=(const Handle&) = delete;
     Handle(Handle&& other) noexcept : value_(other.release()) {}
@@ -23,9 +23,9 @@ public:
         if (this != &other) reset(other.release());
         return *this;
     }
-    HANDLE get() const { return value_; }
-    explicit operator bool() const { return value_ && value_ != INVALID_HANDLE_VALUE; }
-    HANDLE release() { return std::exchange(value_, nullptr); }
+    HANDLE get() const noexcept { return value_; }
+    explicit operator bool() const noexcept { return value_ && value_ != INVALID_HANDLE_VALUE; }
+    HANDLE release() noexcept { return std::exchange(value_, nullptr); }
     void reset(HANDLE value = nullptr)
     {
         if (*this) CloseHandle(value_);

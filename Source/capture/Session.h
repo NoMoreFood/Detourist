@@ -26,6 +26,7 @@ struct CaptureOptions
     int32_t exitApi = -1;
     bool followChildren = true;
     bool instructionEngine = false;
+    bool rawPointerProbes = false;
     bool startMinimized = false;
     std::wstring workingDirectory;
 };
@@ -69,8 +70,8 @@ public:
     void SetBreaks(uint64_t entry, uint64_t exit);
     void SetApiBreaks(int32_t entry, int32_t exit);
     void Continue(const Event& editedCall, bool skip);
-    bool WriteMemory(uint64_t address, const void* bytes, size_t length, std::wstring& error);
-    bool ReadMemory(uint64_t address, size_t length, std::vector<uint8_t>& bytes, std::wstring& error);
+    [[nodiscard]] bool WriteMemory(uint64_t address, const void* bytes, size_t length, std::wstring& error);
+    [[nodiscard]] bool ReadMemory(uint64_t address, size_t length, std::vector<uint8_t>& bytes, std::wstring& error);
     uint32_t BufferLimit() const { return options_.bufferLimit; }
     const std::wstring& Database() const { return databasePath_; }
 private:
@@ -108,7 +109,8 @@ private:
         std::future<std::unique_ptr<Target>> result;
     };
     void Run(uint32_t attachPid, std::wstring executable, std::wstring arguments);
-    std::unique_ptr<Target> PrepareTarget(DWORD pid, int64_t parent, bool launched, DWORD primaryThreadId = 0,
+    [[nodiscard]] std::unique_ptr<Target> PrepareTarget(DWORD pid, int64_t parent,
+        bool launched, DWORD primaryThreadId = 0,
         bool suspended = false, std::shared_ptr<std::atomic<LONG>> progress = {});
     void SyncBreaks(SharedHeader* header) const;
     void RegisterTarget(std::unique_ptr<Target> target);

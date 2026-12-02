@@ -15,13 +15,14 @@ namespace Detourist
 {
 uint32_t NativeExportCount = 0;
 char UnknownNativeExports[UnknownNativeExportsCapacity]{};
-uintptr_t NativeImageStart = 0;
-uintptr_t NativeImageEnd = 0;
+static uintptr_t NativeImageStart = 0;
+static uintptr_t NativeImageEnd = 0;
 DWORD NativeThreadStatus() { return static_cast<DWORD>(NtCurrentTeb()->LastStatusValue); }
 void RestoreNativeThreadStatus(DWORD status) { NtCurrentTeb()->LastStatusValue = static_cast<NTSTATUS>(status); }
+DWORD CurrentObserverThreadId() noexcept { return HandleToUlong(NtCurrentTeb()->ClientId.UniqueThread); }
 bool NativeThreadReady()
 {
-    if (ProcessShuttingDown) return false;
+    if (ProcessShuttingDown || IsObserverThreadDetached()) return false;
     // Loader syscalls can precede this DLL's TLS allocation on a newly created thread.
     auto slots = reinterpret_cast<void**>(NtCurrentTeb()->ThreadLocalStoragePointer);
     return slots && slots[_tls_index];
@@ -62,7 +63,7 @@ void EmitNative(Call& call, Slot* slot, bool leaving)
     CaptureBuiltinParameters(call, slot, leaving);
 }
 
-template<Api Id, class Function> void* NativeObserverEntry(void** original)
+template<Api Id, class Function> static void* NativeObserverEntry(void** original)
 {
 #ifndef _WIN64
     if (Definition(Id).hookFlags & HookContinuation)
@@ -108,7 +109,7 @@ void AddNativeHooks(std::vector<HookDefinition>& hooks)
         auto name = reinterpret_cast<const char*>(base + names[index]);
         if (name[0] != 'N' || name[1] != 't' || name[2] < 'A' || name[2] > 'Z') continue;
         ++NativeExportCount;
-        bool known = std::any_of(std::begin(ApiDefinitions), std::end(ApiDefinitions), [&](const auto& definition)
+        bool known = std::ranges::any_of(ApiDefinitions, [&](const auto& definition)
         {
             return strcmp(definition.name, name) == 0;
         });

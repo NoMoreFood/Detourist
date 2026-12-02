@@ -169,12 +169,12 @@ struct InstalledHook
     bool attached;
 };
 std::vector<InstalledHook> HookRegistry;
-uint32_t LifetimeHooks = 0;
+static uint32_t LifetimeHooks = 0;
 using HookModule = std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)>;
-thread_local std::vector<HookModule>* HookModuleReferences = nullptr;
-std::atomic<void*> NativeHookOriginals[NativeHookCapacity]{};
+static thread_local std::vector<HookModule>* HookModuleReferences = nullptr;
+static std::atomic<void*> NativeHookOriginals[NativeHookCapacity]{};
 
-void PublishNativeHookAddress(void* address, Api api, void* original, bool installed)
+static void PublishNativeHookAddress(void* address, Api api, void* original, bool installed)
 {
     auto value = reinterpret_cast<LONG64>(address);
     auto bucket = (static_cast<uint64_t>(value) >> 4) % std::size(DetouristNativeHookAddresses);
@@ -250,7 +250,7 @@ FARPROC NativeInteropTarget(FARPROC function)
     return function;
 }
 
-void CountInstalledHooks()
+static void CountInstalledHooks()
 {
     InstalledNativeCount = AvailableNativeCount = InstalledWin32Count = AvailableWin32Count = InstalledComCount = 0;
     InstalledExportCount = 0;
@@ -288,7 +288,7 @@ HMODULE ResolveHookModule(const wchar_t* name)
     return module;
 }
 
-bool RelocatesCall(void* address)
+static bool RelocatesCall(void* address)
 {
     // Relocated calls can leave an exception return address without Windows unwind metadata.
     auto start = static_cast<const BYTE*>(address);
@@ -309,7 +309,7 @@ bool RelocatesCall(void* address)
     return false;
 }
 
-std::pair<HMODULE, bool> HookTargetModule(void* address, DWORD flags)
+static std::pair<HMODULE, bool> HookTargetModule(void* address, DWORD flags)
 {
     // Sandbox exports can forward through private executable stubs into their owning image.
     for (unsigned depth = 0; depth < MaxForwarderDepth; ++depth)
@@ -340,7 +340,7 @@ std::pair<HMODULE, bool> HookTargetModule(void* address, DWORD flags)
     return {nullptr, false};
 }
 
-uint64_t CommitHooks(std::vector<HookDefinition>& hooks, Transport* transport)
+static uint64_t CommitHooks(std::vector<HookDefinition>& hooks, Transport* transport)
 {
     if (BroadHooks)
     {

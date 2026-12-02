@@ -28,9 +28,9 @@ constexpr ULONGLONG FlushIntervalMs = 20;
 constexpr DWORD PollIntervalMs = 10;
 constexpr DWORD IdleWaitMs = 2;
 constexpr DWORD BootstrapWaitMs = 1;
-constexpr size_t TransportBatchSize = 256;
+constexpr size_t TransportBatchSize = 2048;
 
-uintptr_t FindModule(DWORD pid, const std::wstring& module)
+static uintptr_t FindModule(DWORD pid, const std::wstring& module)
 {
     bool fullPath = std::filesystem::path(module).is_absolute();
     Handle snapshot;
@@ -85,7 +85,7 @@ uintptr_t RemoteSystemProcedure(DWORD pid, void* procedure)
         reinterpret_cast<uintptr_t>(procedure) - reinterpret_cast<uintptr_t>(owner);
 }
 
-DWORD RemoteInvokeData(HANDLE process, uintptr_t procedure, const void* data, size_t bytes, HANDLE cancellation,
+static DWORD RemoteInvokeData(HANDLE process, uintptr_t procedure, const void* data, size_t bytes, HANDLE cancellation,
     HANDLE startupToken, const TransportHandles* transferredHandles = nullptr)
 {
     bool transferred = false;
@@ -311,7 +311,11 @@ void Session::SetFilters(uint64_t mask, uint64_t categories)
     std::lock_guard lock(mutex_);
     filters_ = CaptureFilters(mask, categories);
     for (const auto& target : targets_)
-        InterlockedExchange64(&target->transport.Header()->enabledFilters, static_cast<LONGLONG>(filters_.load()));
+    {
+        auto header = target->transport.Header();
+        InterlockedExchange64(&header->enabledFilters, static_cast<LONGLONG>(filters_.load()));
+        InterlockedIncrement64(&header->wrapGeneration);
+    }
 }
 void Session::SetExcludedApis(const std::vector<std::string>& names)
 {
@@ -324,7 +328,7 @@ void Session::SetExcludedApis(const std::vector<std::string>& names)
             throw std::runtime_error("Select a valid API name to exclude.");
         hashes.push_back(ApiNameHash(name));
     }
-    std::sort(hashes.begin(), hashes.end());
+    std::ranges::sort(hashes);
     hashes.erase(std::unique(hashes.begin(), hashes.end()), hashes.end());
     std::lock_guard lock(mutex_);
     excludedApis_ = std::move(hashes);
@@ -365,6 +369,7 @@ void Session::ApplyExclusions(Target& target)
             InterlockedExchange64(&header->excludedApis[vacant], static_cast<LONGLONG>(hash));
     }
     InterlockedExchange(&header->excludedApiCount, static_cast<LONG>(hashes.size()));
+    InterlockedIncrement64(&header->wrapGeneration);
 }
 
 void Session::SetBreaks(uint64_t entry, uint64_t exit) { entryBreaks_ = entry; exitBreaks_ = exit; }
@@ -538,10 +543,10 @@ void BootstrapTarget(DWORD pid, DWORD primaryThreadId, bool initializeLoader, [[
         if (error) throw std::runtime_error("Agent initialization failed: " + Utf8(ErrorText(error)));
         HANDLE ready[]{transport.ReadyEvent(), cancellation};
         auto deadline = GetTickCount64() + StartupTimeoutMs;
-        for (;;)
+        for (uint32_t poll = 0;; ++poll)
         {
             transport.ServiceThreadIds(process.get(), pid);
-            auto waited = WaitForMultipleObjects(cancellation ? 2 : 1, ready, FALSE, PollIntervalMs);
+            auto waited = WaitForMultipleObjects(cancellation ? 2 : 1, ready, FALSE, poll < 50 ? 1 : PollIntervalMs);
             if (waited == WAIT_OBJECT_0) break;
             if (waited == WAIT_TIMEOUT && GetTickCount64() < deadline) continue;
             InterlockedExchange(&header->stop, TransportStopping);
@@ -551,7 +556,7 @@ void BootstrapTarget(DWORD pid, DWORD primaryThreadId, bool initializeLoader, [[
             throw std::runtime_error("Capture hook installation failed: " + Utf8(ErrorText(header->error)));
 #ifdef DETOURIST_INSTRUCTION_ENGINE
         if (instructionEngine)
-            StartInstructionEngine(pid, agentStartup.handles.mapping, *header, launched, startupToken.get());
+            StartInstructionEngine(pid, agentStartup.handles.mapping, *header, launched, startupToken.get(), module);
 #else
         if (instructionEngine) throw std::runtime_error("The instruction engine is unavailable in this build.");
 #endif
@@ -649,6 +654,7 @@ std::unique_ptr<Session::Target> Session::PrepareTarget(DWORD pid, int64_t paren
     auto name = L"Local\\Detourist." + std::wstring(identity);
     target->transport.Create(name, pid, options_.bufferLimit, options_.stackDepth,
         filters_.load() & AllApis, options_.followChildren, CaptureCatalogName(target->pointerSize));
+    target->transport.Header()->rawPointerProbes = options_.rawPointerProbes ? 1 : 0;
     ApplyExclusions(*target);
     target->transport.Header()->enabledFilters = static_cast<LONGLONG>(filters_.load());
     target->transport.Header()->bootstrapDeferred = suspended;
@@ -730,12 +736,19 @@ std::unique_ptr<Session::Target> Session::PrepareTarget(DWORD pid, int64_t paren
 
 void Session::SyncBreaks(SharedHeader* header) const
 {
-    header->entryBreaks = static_cast<LONGLONG>(entryBreaks_.load());
-    header->exitBreaks = static_cast<LONGLONG>(exitBreaks_.load());
-    header->entryApi = entryApi_;
-    header->exitApi = exitApi_;
-    header->debuggerActive = (entryBreaks_ || exitBreaks_ || entryApi_ >= 0 || exitApi_ >= 0) ?
+    const auto entryBreaks = static_cast<LONGLONG>(entryBreaks_.load());
+    const auto exitBreaks = static_cast<LONGLONG>(exitBreaks_.load());
+    const auto entryApi = static_cast<LONG>(entryApi_);
+    const auto exitApi = static_cast<LONG>(exitApi_);
+    const bool changed = header->entryBreaks != entryBreaks || header->exitBreaks != exitBreaks ||
+        header->entryApi != entryApi || header->exitApi != exitApi;
+    header->entryBreaks = entryBreaks;
+    header->exitBreaks = exitBreaks;
+    header->entryApi = entryApi;
+    header->exitApi = exitApi;
+    header->debuggerActive = (entryBreaks || exitBreaks || entryApi >= 0 || exitApi >= 0) ?
         CooperativeDebugger : 0;
+    if (changed) InterlockedIncrement64(&header->wrapGeneration);
 }
 
 void Session::RegisterTarget(std::unique_ptr<Target> target)
@@ -751,9 +764,12 @@ void Session::RegisterTarget(std::unique_ptr<Target> target)
 
     // Register transports under the same lock used to publish pause and filter changes.
     std::lock_guard lock(mutex_);
-    header->enabledFilters = static_cast<LONGLONG>(filters_.load());
+    const auto activeFilters = static_cast<LONGLONG>(filters_.load());
+    const bool filtersChanged = header->enabledFilters != activeFilters;
+    header->enabledFilters = activeFilters;
     header->capturePaused = paused_ ? 1 : 0;
     SyncBreaks(header);
+    if (filtersChanged) InterlockedIncrement64(&header->wrapGeneration);
     ++totalProcesses_;
     auto release = target->transport.BootstrapReleaseEvent();
     targets_.push_back(std::move(target));
@@ -857,8 +873,8 @@ void Session::RecordModuleChanges(Target& target)
 {
     // Loader publications remain readable after process exit and never depend on the target's worker draining a queue.
     auto header = target.transport.Header();
-    auto read = InterlockedCompareExchange64(&header->moduleChangeRead, 0, 0);
-    auto write = InterlockedCompareExchange64(&header->moduleChangeWrite, 0, 0);
+    auto read = ReadShared64(header->moduleChangeRead);
+    auto write = ReadShared64(header->moduleChangeWrite);
     if (write < read || write - read > ModuleHistoryCapacity)
         throw std::runtime_error("Invalid module history queue.");
     while (read < write)
@@ -917,7 +933,7 @@ void Session::PublishStatus(const std::wstring& message)
             (skippedChildren_ == 1 ? L" child process was not attached." : L" child processes were not attached.");
 }
 
-Handle SuspendCapturedProcess(DWORD pid)
+static Handle SuspendCapturedProcess(DWORD pid)
 {
     // Closing the state-change handle releases the freeze, including when the collector terminates unexpectedly.
     using Create = LONG (NTAPI*)(HANDLE*, ACCESS_MASK, void*, HANDLE, ULONG);
@@ -1072,7 +1088,7 @@ private:
     std::wstring classId_, key_, server_;
 };
 
-std::vector<wchar_t> ProfilingEnvironment(const std::wstring& classId)
+static std::vector<wchar_t> ProfilingEnvironment(const std::wstring& classId)
 {
     auto compare = [](const std::wstring& left, const std::wstring& right)
     {
@@ -1219,7 +1235,7 @@ void Session::Run(uint32_t attachPid, std::wstring executable, std::wstring argu
                 }
 #endif
                 ApplyExclusions(target);
-                bool preparingChild = std::any_of(attachments_.begin(), attachments_.end(),
+                bool preparingChild = std::ranges::any_of(attachments_,
                     [&target](const Attachment& attachment)
                     {
                         return attachment.request && attachment.parent == target.id;
@@ -1240,8 +1256,11 @@ void Session::Run(uint32_t attachPid, std::wstring executable, std::wstring argu
                 work |= received != 0;
                 for (auto& child : header->children)
                 {
+                    // Only pending requests need a capacity check and an atomic claim.
+                    if (child.state != static_cast<LONG>(ChildRequestState::Pending)) continue;
+
                     // Caller-suspended children retain a target slot while releasing active bootstrap capacity.
-                    if (!stop_ && std::count_if(attachments_.begin(), attachments_.end(),
+                    if (!stop_ && std::ranges::count_if(attachments_,
                         [](const Attachment& attachment)
                         {
                             return attachment.progress->load() != static_cast<LONG>(AttachmentProgress::ApcQueued);
@@ -1280,15 +1299,16 @@ void Session::Run(uint32_t attachPid, std::wstring executable, std::wstring argu
                         static_cast<LONG>(ChildRequestState::Abandoned))
                         InterlockedExchange(&child.state, static_cast<LONG>(ChildRequestState::Idle));
                 }
-                bool unclaimedChild = !stop_ && std::any_of(std::begin(header->children), std::end(header->children),
-                    [](ChildRequest& child)
-                    {
-                        return InterlockedCompareExchange(&child.state, 0, 0) ==
-                            static_cast<LONG>(ChildRequestState::Pending);
-                    });
+
+                // Recheck for a final child request before retiring its parent.
                 bool exited = WaitForSingleObject(target.process.get(), 0) == WAIT_OBJECT_0;
                 bool stopped = header->state == static_cast<LONG>(AgentState::Stopped);
                 if (exited || stopped) RecordModuleChanges(target);
+                bool unclaimedChild = (exited || stopped) && !stop_ &&
+                    std::ranges::any_of(header->children, [](const ChildRequest& child)
+                    {
+                        return child.state == static_cast<LONG>(ChildRequestState::Pending);
+                    });
                 bool drained = header->dequeue == header->enqueue;
                 if ((exited || stopped) && (drained || !work) && !preparingChild && !unclaimedChild)
                 {
@@ -1318,6 +1338,10 @@ void Session::Run(uint32_t attachPid, std::wstring executable, std::wstring argu
                     {
                         store_->Add(target.id, record);
                     })) {}
+                    if (exited) target.transport.ReadAbandoned([&](const RecordView& record)
+                    {
+                        store_->Add(target.id, record);
+                    });
                     drained = header->dequeue == header->enqueue;
                     std::wstring targetState = exited ? L"Exited" : L"Detached";
                     DWORD exitCode = 0;
@@ -1326,8 +1350,7 @@ void Session::Run(uint32_t attachPid, std::wstring executable, std::wstring argu
                         wchar_t code[24];
                         swprintf_s(code, L"0x%08lX", exitCode);
                         targetState += L" (" + std::wstring(code) + L")";
-                        if (std::find(options_.expectedExitCodes.begin(), options_.expectedExitCodes.end(), exitCode) ==
-                            options_.expectedExitCodes.end())
+                        if (!std::ranges::contains(options_.expectedExitCodes, exitCode))
                         {
                             store_->Diagnostic(target.id, L"Target exited with code " + std::wstring(code));
                             ++failedTargets;
@@ -1416,11 +1439,20 @@ void Session::Run(uint32_t attachPid, std::wstring executable, std::wstring argu
                 // Published records wake an idle collector without waiting for the polling timer.
                 HANDLE events[MAXIMUM_WAIT_OBJECTS];
                 DWORD count = 0;
+                bool published = false;
                 for (const auto& target : targets_)
                     if (count < MAXIMUM_WAIT_OBJECTS)
+                    {
+                        // Announce the wait before rechecking so a producer that saw an empty queue signals it.
+                        auto header = target->transport.Header();
+                        InterlockedExchange(&header->collectorWaiting, 1);
+                        published |= PoolIndex(ReadShared64(header->readySlots)) != 0;
                         events[count++] = target->transport.DataEvent();
-                if (count) WaitForMultipleObjects(count, events, FALSE, IdleWaitMs);
-                else Sleep(IdleWaitMs);
+                    }
+                if (count && !published) WaitForMultipleObjects(count, events, FALSE, IdleWaitMs);
+                else if (!count) Sleep(IdleWaitMs);
+                for (const auto& target : targets_)
+                    InterlockedExchange(&target->transport.Header()->collectorWaiting, 0);
             }
         }
         store_->Finish();

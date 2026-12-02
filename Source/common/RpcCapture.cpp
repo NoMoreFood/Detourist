@@ -3,6 +3,7 @@
 #include <phnt.h>
 #pragma warning(pop)
 #include "RpcCapture.h"
+#include "TransportPool.h"
 #include "RpcFormats.h"
 #include "AsyncIo.h"
 #include "CatalogView.h"
@@ -54,7 +55,7 @@ const char* RpcTypeName(RpcValueType type)
     return index < std::size(names) ? names[index] : names[0];
 }
 
-void DescribeRpcParameter(RpcCaptureState& state, uint32_t index)
+static void DescribeRpcParameter(RpcCaptureState& state, uint32_t index)
 {
     auto& parameter = state.parameters[index];
     auto& info = state.info.parameters[index];
@@ -118,7 +119,7 @@ void DescribeRpcParameter(RpcCaptureState& state, uint32_t index)
     if (parameter.attributes & RpcReturn) state.info.flags |= RpcPartial;
 }
 
-bool RpcProcedure32(RpcCaptureState& state, uint64_t format, uint64_t types, bool legacy = false)
+static bool RpcProcedure32(RpcCaptureState& state, uint64_t format, uint64_t types, bool legacy = false)
 {
     uint8_t first[2]{};
     if (!ReadRpc(format, first)) return false;
@@ -206,7 +207,7 @@ bool RpcProcedure32(RpcCaptureState& state, uint64_t format, uint64_t types, boo
     return true;
 }
 
-bool RpcProcedure64(RpcCaptureState& state, uint64_t format)
+static bool RpcProcedure64(RpcCaptureState& state, uint64_t format)
 {
     NDR64_PROC_FORMAT procedure{};
     if (!ReadRpc(format, procedure) || procedure.NumberOfParams > MaximumArguments ||
@@ -377,7 +378,7 @@ bool PrepareRpcProxyCapture(RpcCaptureState& state, uint64_t table, const GUID* 
     abi.resultBytes = sizeof(HRESULT);
     abi.supported = true;
     abi.callingConvention = ExportCallingConvention::Stdcall;
-    std::fill(std::begin(abi.argumentBytes), std::end(abi.argumentBytes), static_cast<uint8_t>(sizeof(void*)));
+    std::ranges::fill(abi.argumentBytes, static_cast<uint8_t>(sizeof(void*)));
     for (uint32_t index = 0; index < state.info.parameterCount; ++index)
     {
         auto& parameter = state.info.parameters[index];
@@ -488,9 +489,9 @@ void ObserveRpcDescriptorEdits(RpcCaptureState& state, const uint64_t* before, E
 }
 
 struct RpcSerializationHandle { uint64_t handle; uint32_t operation; };
-RpcSerializationHandle RpcSerializationHandles[RpcSerializationHandleCapacity]{};
-volatile LONG RpcSerializationLock = 0;
-volatile LONG RpcSerializationUncertain = 0;
+static RpcSerializationHandle RpcSerializationHandles[RpcSerializationHandleCapacity]{};
+static volatile LONG RpcSerializationLock = 0;
+static volatile LONG RpcSerializationUncertain = 0;
 uint32_t (WINAPI* RpcSerializationLookup)(uint64_t) = nullptr;
 
 void InvalidateRpcSerialization()
@@ -498,7 +499,7 @@ void InvalidateRpcSerialization()
     InterlockedExchange(&RpcSerializationUncertain, 1);
 }
 
-bool LockRpcSerialization()
+static bool LockRpcSerialization()
 {
     for (uint32_t attempt = 0; attempt < 64; ++attempt)
     {
@@ -508,7 +509,7 @@ bool LockRpcSerialization()
     return false;
 }
 
-void StoreRpcSerialization(uint64_t handle, uint32_t operation)
+static void StoreRpcSerialization(uint64_t handle, uint32_t operation)
 {
     if (!handle || handle == UINT64_MAX) return;
     if (!LockRpcSerialization()) { InvalidateRpcSerialization(); return; }
@@ -583,7 +584,9 @@ public:
     uint16_t Append(uint32_t parameter, uint16_t parent, RpcValueType type, uint64_t address, uint64_t bytes,
         uint32_t offset = 0, uint32_t stride = 0, bool text = false, uint64_t storage = UINT64_MAX)
     {
-        const auto available = header_->payloadCapacity - slot_->event.payloadBytes;
+        const auto desired = static_cast<uint32_t>(std::min<uint64_t>(bytes, header_->bufferLimit));
+        const auto available = EnsureSlotPayload(slot_, header_,
+            static_cast<uint32_t>(sizeof(Value) + sizeof(RpcValueInfo)) + desired);
         if (next_ >= RpcMaxValueNodes || available < sizeof(Value) + sizeof(RpcValueInfo))
         { state_.info.flags |= RpcPartial; return RpcNoParent; }
         auto data = Transport::Payload(slot_) + slot_->event.payloadBytes;
@@ -1020,7 +1023,7 @@ private:
     uint16_t next_ = 0;
 };
 
-void BeginRpcAsync(RpcCaptureState& state, Event& event, SharedHeader* header)
+static void BeginRpcAsync(RpcCaptureState& state, Event& event, SharedHeader* header)
 {
     if (!(state.info.flags & RpcDescriptorValid) || !(state.info.flags & RpcAsynchronous) ||
         state.info.flags & RpcObjectProcedure || event.flags & (Skipped | Unwound)) return;
@@ -1029,7 +1032,7 @@ void BeginRpcAsync(RpcCaptureState& state, Event& event, SharedHeader* header)
 
     // Shared session storage preserves descriptors and submitted capacities across engines and completion threads.
     if (!LockSession(header->rpcLock)) { state.info.flags |= RpcPartial; return; }
-    auto pending = std::find_if(std::begin(header->rpcAsync), std::end(header->rpcAsync),
+    auto pending = std::ranges::find_if(header->rpcAsync,
         [](const auto& entry) { return !entry.control; });
     if (pending != std::end(header->rpcAsync))
     {
@@ -1105,7 +1108,8 @@ void CaptureRpcValues(RpcCaptureState& state, Event& event, Slot* slot, SharedHe
         state.info.flags &= ~RpcOutputsDeferred;
     }
     const auto position = slot->event.payloadBytes;
-    if (header->payloadCapacity - position < sizeof(Value) + sizeof(RpcCallInfo)) return;
+    if (EnsureSlotPayload(slot, header, sizeof(Value) + sizeof(RpcCallInfo)) < sizeof(Value) + sizeof(RpcCallInfo))
+        return;
     slot->event.payloadBytes += sizeof(Value) + sizeof(RpcCallInfo);
     if (state.info.flags & RpcDescriptorValid && !(leaving && event.flags & (Skipped | Unwound)) &&
         !(leaving && event.flags & Failed && (objectAsync || event.kind == EventKind::AsyncCompletion)))

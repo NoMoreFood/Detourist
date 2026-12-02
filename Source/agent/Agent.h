@@ -21,6 +21,9 @@ extern volatile LONG ManagedProfilerState;
 [[msvc::no_tls_guard]] extern constinit thread_local uint64_t CallIdentity;
 [[msvc::no_tls_guard]] extern constinit thread_local bool FollowingChild;
 [[msvc::no_tls_guard]] extern constinit thread_local CaptureClock CaptureTime;
+[[msvc::no_tls_guard]] extern constinit thread_local Slot* PendingEntrySlot;
+[[msvc::no_tls_guard]] extern constinit thread_local Transport* PendingEntryTransport;
+void FlushPendingEntrySlot() noexcept;
 extern uint32_t InstalledNativeCount;
 extern uint32_t AvailableNativeCount;
 extern uint32_t NativeExportCount;
@@ -35,6 +38,7 @@ extern bool BroadHooks;
 struct Call
 {
     Transport* transport = nullptr;
+    Slot* deferredSlot = nullptr;
     const CatalogPlan* exportPlan = nullptr;
     RpcCaptureState* rpc = nullptr;
     uint64_t returnBuffer = 0;
@@ -104,7 +108,7 @@ private:
 struct HookDefinition { Api api; void** original; void* observer; };
 void AddNativeHooks(std::vector<HookDefinition>& hooks);
 #ifndef _WIN64
-void* PrepareNativeContinuation(Api api, void** original, const ExportSignature& signature);
+[[nodiscard]] void* PrepareNativeContinuation(Api api, void** original, const ExportSignature& signature);
 #endif
 FARPROC NativeInteropObserver(FARPROC function);
 FARPROC NativeInteropTarget(FARPROC function);
@@ -114,7 +118,7 @@ void AddWin32Hooks(std::vector<HookDefinition>& hooks);
 void AddUnpatchedWin32Hooks(std::vector<HookDefinition>& hooks);
 void AddWin32uHooks(std::vector<HookDefinition>& hooks);
 void AddExportHooks(std::vector<HookDefinition>& hooks, const CatalogView& catalog);
-bool ExportEntryPatchable(void* address);
+[[nodiscard]] bool ExportEntryPatchable(void* address);
 void ActivateExportHooks();
 FARPROC ExportInteropObserver(HMODULE module, LPCSTR name, FARPROC function);
 FARPROC ExportInteropTarget(FARPROC function);
@@ -150,8 +154,13 @@ void DiscoverComOutput(HRESULT result, uint64_t output, const IID* iid);
 void DiscoverWin32ComOutput(Api api, uint64_t result, const uint64_t* arguments);
 
 void AddStackHooks(std::vector<HookDefinition>& hooks);
-bool IsStackHook(void* observer);
+[[nodiscard]] bool IsStackHook(void* observer);
 void CaptureCallStack(Call& call, Slot* slot);
+void InvalidateStackImageCache() noexcept;
+DWORD CurrentObserverThreadId() noexcept;
+void AttachObserverThread() noexcept;
+void DetachObserverThread() noexcept;
+[[nodiscard]] bool IsObserverThreadDetached() noexcept;
 
 struct ExportCallInfo
 {
@@ -161,23 +170,23 @@ struct ExportCallInfo
     AsyncIoRole asyncRole = AsyncIoRole::None;
 };
 ExportCallInfo ResolveExportCall(Api api, const Transport& transport);
-bool PublishExportMetadata(Call& call);
+[[nodiscard]] bool PublishExportMetadata(Call& call);
 HMODULE ResolveHookModule(const wchar_t* name);
 void CaptureBuiltinParameters(Call& call, Slot* slot, bool leaving);
 bool CaptureRpcMarshalValues(Call& call, Slot* slot, bool leaving);
 void EmitWin32u(Call& call, Slot* slot, bool leaving);
-bool IsWin32uFailure(Api api, uint64_t result);
-bool NativeThreadReady();
+[[nodiscard]] bool IsWin32uFailure(Api api, uint64_t result);
+[[nodiscard]] bool NativeThreadReady();
 void WINAPI ObserveNativeDelegate(uintptr_t address);
-bool EnableNativeGateways(HMODULE runtime);
+[[nodiscard]] bool EnableNativeGateways(HMODULE runtime);
 void DisableNativeGateways();
-bool PublishManagedApiMetadata(Api api, Transport* transport);
+[[nodiscard]] bool PublishManagedApiMetadata(Api api, Transport* transport);
 void RefreshManagedApiCategories();
 uint64_t ManagedApiCategoryMask(Api api);
 uint64_t ManagedApiNameHash(Api api);
 void EmitNative(Call& call, Slot* slot, bool leaving);
-bool NativeStackSafe(uint64_t caller = 0);
-DWORD NativeThreadStatus();
+[[nodiscard]] bool NativeStackSafe(uint64_t caller = 0);
+[[nodiscard]] DWORD NativeThreadStatus();
 void RestoreNativeThreadStatus(DWORD status);
 
 // Observer work must leave the application's thread state intact, including nested observations.

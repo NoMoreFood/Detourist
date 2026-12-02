@@ -78,6 +78,6 @@ Slot* InstructionChannel::Acquire()
 
 void InstructionChannel::Publish(Slot* slot)
 {
-    if (PublishSlot(header, slot)) NtSetEvent(data, nullptr);
+    if (PublishSlot(header, slot) && header->collectorWaiting) NtSetEvent(data, nullptr);
 }
 }

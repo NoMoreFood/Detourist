@@ -118,15 +118,21 @@ struct InstructionDefinition
     void* volatile rttiLocator;
     volatile LONG published, queryProbe, sharedComAddress, sharedExport, wrapped;
     bool known, interfaceWrapPending, retired, continuation, coverageCounted, entryOnly, provisional, ambiguousExport,
-        stackProbe, optionalMode, callbackRegistration, wglLookup, nativeImportAlias, rpcProxy;
+        stackProbe, optionalMode, callbackRegistration, wglLookup, nativeImportAlias, rpcProxy,
+        alwaysWrap, wrapFailed, superseded, blockingCall;
+    // Name-only formatter and trace checks that failed once are skipped on later calls.
+    bool formatAbsent, traceAbsent;
 };
 
 struct InstructionFrame
 {
     InstructionChannel* transport;
+    Slot* deferredSlot;
     Event event;
     CaptureClock* clock;
     int64_t invocationStarted;
+    // Observation boundaries double as record timestamps, saving separate counter reads.
+    int64_t entryClock, returnClock;
     InstructionDefinition* definition;
     InstructionDefinition* nativeBoundary;
     uint64_t nativeCallId, nativeParentId;
@@ -170,6 +176,9 @@ struct InstructionSyscalls
 struct InstructionThread
 {
     CaptureClock clock;
+    ObserverThreadPointers observer;
+    bool observerBound, observerDetached;
+    Slot* pendingSlot;
     InstructionFrames* blocks;
     InstructionFrame* freeFrames;
     InstructionFrame* current;
@@ -178,6 +187,21 @@ struct InstructionThread
     uint64_t comInstance, comCaller;
     uint32_t comSlot;
 };
+
+inline CaptureClock* ValidFrameClock(InstructionThread* thread, CaptureClock* clock) noexcept
+{
+    if (!clock || !thread) return nullptr;
+    if (clock == &thread->clock) return clock;
+    if (!thread->observerBound || thread->observerDetached || !thread->observer.slotGeneration ||
+        thread->observer.slotGeneration->load(std::memory_order_acquire) != thread->observer.expectedGeneration ||
+        (thread->observer.processShuttingDown && *thread->observer.processShuttingDown))
+    {
+        thread->observerBound = false;
+        thread->observerDetached = true;
+        return nullptr;
+    }
+    return clock;
+}
 
 ExportSignature PublicSignature(Api api);
 ExportSignature SignatureFor(Api api);
@@ -190,6 +214,8 @@ void FreeCaptureCatalog();
 const RuntimeInterface* RuntimeInterfaceFor(const GUID& iid);
 const RuntimeExport* RuntimeInterfaceMethod(const RuntimeInterface& contract, uint32_t slot);
 const GUID* RuntimeInterfaceIdentity(uint16_t index);
+const CatalogInterface* CatalogInterfaceByName(const char* name);
+const CatalogInterface* CatalogInterfaceByRtti(const char* decorated);
 bool RuntimeImplicitArrayCount(const InstructionFrame& call, uint32_t index, uint64_t& count);
 struct FormatCaptureResult
 {
@@ -225,7 +251,8 @@ void DiscoverInstructionCom(InstructionFrame& call);
 void DiscoverComCall(void* target, uintptr_t instance, uintptr_t base, uint32_t slot, uintptr_t caller);
 void ForgetComTables(const module_data_t* module);
 bool ValidateComGeneration(void* table, uint64_t generation);
-void DiscoverQueryInterface(void* target, uintptr_t instance, uintptr_t identity, uintptr_t output);
+void DiscoverQueryInterface(void* target, uintptr_t instance, uintptr_t identity, uintptr_t output,
+    void** siteTarget);
 bool ConfirmQueryInterface(InstructionFrame& call);
 void DiscoverInstructionInputs(InstructionFrame& call);
 void DiscoverImageInterfaces(const module_data_t* module, uint64_t sections, uint16_t count);
@@ -238,14 +265,17 @@ InstructionDefinition* ResolveInterfaceDefinition(InstructionDefinition* definit
     uint32_t slot = UINT32_MAX);
 bool ExportFailure(const InstructionDefinition& definition, uint64_t result);
 bool InstructionFailure(Api api, uint64_t result);
-void PublishInstruction(InstructionFrame& call, bool leaving);
+bool IsBlockingExportName(const char* name, Api typed);
+void FlushThreadPendingSlots(void* context, InstructionThread& thread);
+void SyncExportWraps(bool wait);
+void PublishInstruction(InstructionFrame& call, bool leaving, bool allowDefer = true);
 void PublishDefinition(InstructionDefinition& definition);
 void CopyDescription(wchar_t* output, size_t capacity, const wchar_t* text);
 Api FindExportType(const char* module, const char* name);
 uint32_t RawWin32uArguments(const char* name);
 InstructionDefinition* ExportDefinitionAt(void* address);
 void InitializeExports();
-void DiscoverExports(const module_data_t* module);
+void DiscoverExports(const module_data_t* module, bool forwardersOnly = false);
 void RemoveExports(const module_data_t* module);
 void FreeExports();
 void EndExportThread(void* context, InstructionThread& thread);
@@ -254,8 +284,9 @@ void CompleteInstructionChild(InstructionFrame& call, bool success);
 bool InstructionBreakpoint(InstructionFrame& call, bool leaving);
 void SetApplicationError(void* context, uint32_t error);
 uint32_t ApplicationError(void* context);
-bool InstructionObserver(void* context, uint64_t caller, ObserverContext* observer = nullptr);
-void SetInstructionObserver(void* context, const ObserverContext& observer);
+bool InstructionObserver(void* context, InstructionThread* thread, uint64_t caller,
+    ObserverContext* observer = nullptr);
+void SetInstructionObserver(void* context, InstructionThread& thread, const ObserverContext& observer);
 bool ReadInstructionString(const char* source, char* output, size_t capacity);
 InstructionDefinition* ResolveInstructionImport(InstructionDefinition* definition, uint64_t caller);
 void ForgetInstructionImports(const module_data_t* module);
@@ -273,6 +304,10 @@ bool WriteInstructionArgument(void* wrapped, dr_mcontext_t& machine, const Expor
 uint64_t PrepareAsyncCallback(void* context, InstructionFrame& frame, uint32_t& parameter);
 extern InstructionChannel InstructionTransport;
 extern void* DefinitionLock;
+extern void* WrapSyncLock;
+extern volatile LONGLONG AppliedWrapGeneration;
+extern volatile LONG ObservedComActive;
+extern volatile LONG64* NativeStackImageEpoch;
 extern int ThreadSlot;
 extern int SyscallSlot;
 }

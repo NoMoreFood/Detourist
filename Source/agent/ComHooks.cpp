@@ -27,7 +27,7 @@ constexpr size_t VariantDescriptionCapacity = 96;
 #include "ComCatalog.inc"
 #undef COM_EXPORT
 #undef COM_METHOD
-std::atomic<decltype(&::WindowsGetStringRawBuffer)> OriginalWindowsGetStringRawBuffer = nullptr;
+static std::atomic<decltype(&::WindowsGetStringRawBuffer)> OriginalWindowsGetStringRawBuffer = nullptr;
 
 template<class T> bool ComValue(uint64_t address, T& output)
 {
@@ -41,7 +41,7 @@ template<class T> bool ComValue(uint64_t address, T& output)
 }
 
 struct ComMethodInvocation;
-[[msvc::no_tls_guard]] constinit thread_local ComMethodInvocation* CurrentComInvocation = nullptr;
+[[msvc::no_tls_guard]] static constinit thread_local ComMethodInvocation* CurrentComInvocation = nullptr;
 struct ComMethodInvocation
 {
     void* original;
@@ -62,13 +62,13 @@ void InvokeComMethodObserver(const ComMethodObserver& observer, void* original, 
             observer.signature.resultBytes : 0);
 }
 
-void* OriginalComMethod(uint32_t index)
+static void* OriginalComMethod(uint32_t index)
 {
     return CurrentComInvocation && CurrentComInvocation->slot == index ? CurrentComInvocation->original : nullptr;
 }
 
 template<class R, class... Args, size_t... Indices>
-R InvokeComMethod(Call& call, uint32_t slot, std::index_sequence<Indices...>)
+static R InvokeComMethod(Call& call, uint32_t slot, std::index_sequence<Indices...>)
 {
     auto instance = Argument<void*>(call, 0);
     auto method = reinterpret_cast<R (STDMETHODCALLTYPE*)(void*, Args...)>(OriginalComMethod(slot));
@@ -83,12 +83,12 @@ R InvokeComMethod(Call& call, uint32_t slot, std::index_sequence<Indices...>)
     return static_cast<R>(call.event.result);
 }
 
-void DiscoverComInterface(void* instance, const IID& iid);
+static void DiscoverComInterface(void* instance, const IID& iid);
 void DiscoverComOutput(HRESULT result, uint64_t output, const IID* iid);
-void DiscoverAutomation(uint64_t address, bool input, uint32_t count = 0);
+static void DiscoverAutomation(uint64_t address, bool input, uint32_t count = 0);
 
 template<class R = HRESULT, class... Args>
-R RecordComMethod(Api api, uint32_t slot, void* instance, void* caller, Args... args)
+static R RecordComMethod(Api api, uint32_t slot, void* instance, void* caller, Args... args)
 {
     if (!NativeThreadReady() || ObserverActive)
     {
@@ -131,7 +131,7 @@ R RecordComMethod(Api api, uint32_t slot, void* instance, void* caller, Args... 
     return result;
 }
 
-void DiscoverAutomation(uint64_t address, bool input, uint32_t count)
+static void DiscoverAutomation(uint64_t address, bool input, uint32_t count)
 {
     if (!NativeThreadReady() || ObserverActive) return;
     ObserverScope observer;
@@ -245,7 +245,7 @@ struct ComMethodThunk<api, slot, R (STDMETHODCALLTYPE Owner::*)(Args...)>
     }
 };
 
-void DiscoverComInterface(void* instance, const IID& iid)
+static void DiscoverComInterface(void* instance, const IID& iid)
 {
     void** table = nullptr;
     if (!ComValue(Bits(instance), table) || !table) return;
@@ -312,7 +312,7 @@ void ForgetComModule(HMODULE module, size_t size)
     ForgetComMethodModule(module, size);
 }
 
-template<class T> T ComResult(Call& call, T result)
+template<class T> static T ComResult(Call& call, T result)
 {
     auto error = GetLastError();
     call.Finish(Bits(result), error);
@@ -321,7 +321,7 @@ template<class T> T ComResult(Call& call, T result)
 }
 
 #define COM_ARG(type, index) Argument<type>(call, index)
-HRESULT WINAPI HookCoCreateInstance(REFCLSID classId, IUnknown* outer, DWORD context, REFIID iid, void** output)
+static HRESULT WINAPI HookCoCreateInstance(REFCLSID classId, IUnknown* outer, DWORD context, REFIID iid, void** output)
 {
     if (!NativeThreadReady() || ObserverActive) return OriginalCoCreateInstance(classId, outer, context, iid, output);
     Call call(Api::CoCreateInstance, {Bits(&classId), Bits(outer), context, Bits(&iid), Bits(output)},
@@ -335,7 +335,7 @@ HRESULT WINAPI HookCoCreateInstance(REFCLSID classId, IUnknown* outer, DWORD con
     return ComResult(call, result);
 }
 
-HRESULT WINAPI HookCoCreateInstanceEx(REFCLSID classId, IUnknown* outer, DWORD context,
+static HRESULT WINAPI HookCoCreateInstanceEx(REFCLSID classId, IUnknown* outer, DWORD context,
     COSERVERINFO* server, DWORD count, MULTI_QI* results)
 {
     if (!NativeThreadReady() || ObserverActive)
@@ -361,7 +361,7 @@ HRESULT WINAPI HookCoCreateInstanceEx(REFCLSID classId, IUnknown* outer, DWORD c
     return ComResult(call, result);
 }
 
-HRESULT WINAPI HookCoGetClassObject(REFCLSID classId, DWORD context, LPVOID reserved, REFIID iid, void** output)
+static HRESULT WINAPI HookCoGetClassObject(REFCLSID classId, DWORD context, LPVOID reserved, REFIID iid, void** output)
 {
     if (!NativeThreadReady() || ObserverActive)
         return OriginalCoGetClassObject(classId, context, reserved, iid, output);
@@ -376,7 +376,7 @@ HRESULT WINAPI HookCoGetClassObject(REFCLSID classId, DWORD context, LPVOID rese
     return ComResult(call, result);
 }
 
-HRESULT WINAPI HookRoGetActivationFactory(HSTRING name, REFIID iid, void** output)
+static HRESULT WINAPI HookRoGetActivationFactory(HSTRING name, REFIID iid, void** output)
 {
     if (!NativeThreadReady() || ObserverActive) return OriginalRoGetActivationFactory(name, iid, output);
     Call call(Api::RoGetActivationFactory, {Bits(name), Bits(&iid), Bits(output)}, _ReturnAddress());
@@ -389,7 +389,7 @@ HRESULT WINAPI HookRoGetActivationFactory(HSTRING name, REFIID iid, void** outpu
     return ComResult(call, result);
 }
 
-HRESULT WINAPI HookRoActivateInstance(HSTRING name, IInspectable** output)
+static HRESULT WINAPI HookRoActivateInstance(HSTRING name, IInspectable** output)
 {
     if (!NativeThreadReady() || ObserverActive) return OriginalRoActivateInstance(name, output);
     Call call(Api::RoActivateInstance, {Bits(name), Bits(output)}, _ReturnAddress());

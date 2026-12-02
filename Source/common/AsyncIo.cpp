@@ -86,12 +86,12 @@ uint32_t AsyncCallbackParameter(AsyncIoRole role, AsyncCallbackKind& kind)
 
 constexpr auto UnlockAsyncIo = [](SharedHeader* header) noexcept { InterlockedExchange(&header->asyncLock, 0); };
 using AsyncIoLock = std::unique_ptr<SharedHeader, decltype(UnlockAsyncIo)>;
-uint32_t AsyncBucket(uint64_t control) noexcept
+static uint32_t AsyncBucket(uint64_t control) noexcept
 {
     return static_cast<uint32_t>((control >> 4) ^ (control >> 16)) % AsyncIoBuckets;
 }
 
-uint32_t AsyncControlParameter(AsyncIoRole role) noexcept
+static uint32_t AsyncControlParameter(AsyncIoRole role) noexcept
 {
     if (role >= AsyncIoRole::NtRead && role <= AsyncIoRole::NtDirectory) return 4;
     if (role >= AsyncIoRole::WsaRecv && role <= AsyncIoRole::WsaSendTo)

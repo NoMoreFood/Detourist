@@ -22,14 +22,14 @@ template<class Type> bool ReadRpc(uint64_t address, Type& value)
         ReadRpcMemory(reinterpret_cast<const void*>(address), &value, sizeof(value));
 }
 RpcValueType RpcScalar(uint8_t code, bool ndr64, uint8_t& bytes);
-bool RpcPointer(uint64_t& format, bool ndr64, uint8_t& code);
+[[nodiscard]] bool RpcPointer(uint64_t& format, bool ndr64, uint8_t& code);
 uint32_t RpcMemorySize(uint64_t format, bool ndr64, uint32_t correlationBytes = 4);
 struct RpcArrayExtent
 {
     uint64_t capacity = 0, bytes = 0, element = 0, pointers = 0;
     uint32_t stride = 0;
 };
-bool RpcArray(const RpcCaptureState& state, const Event& event, uint64_t format, bool leaving,
+[[nodiscard]] bool RpcArray(const RpcCaptureState& state, const Event& event, uint64_t format, bool leaving,
     RpcArrayExtent& result, bool capacityOnly = false, uint64_t memory = 0, uint64_t container = 0);
 struct RpcUnionExtent
 {
@@ -37,6 +37,6 @@ struct RpcUnionExtent
     uint32_t bytes = 0, offset = 0;
     uint8_t armCode = 0, switchCode = 0;
 };
-bool RpcUnion(const RpcCaptureState& state, const Event& event, uint64_t format, bool leaving,
+[[nodiscard]] bool RpcUnion(const RpcCaptureState& state, const Event& event, uint64_t format, bool leaving,
     uint64_t memory, uint64_t container, RpcUnionExtent& result);
 }

@@ -37,7 +37,7 @@ constexpr uint32_t EngineLockSpinLimit = 1u << 16;
 }
 
 AsyncIoRole AsyncRole(const char* module, const char* name);
-inline bool AsyncObserver(AsyncIoRole role) { return role >= AsyncIoRole::OverlappedResult; }
+constexpr bool AsyncObserver(AsyncIoRole role) { return role >= AsyncIoRole::OverlappedResult; }
 uint32_t AsyncCallbackParameter(AsyncIoRole role, AsyncCallbackKind& kind);
 void BeginAsyncIo(SharedHeader* header, const Event& event, AsyncIoRole role);
 void FinishAsyncIo(const AsyncIoSink& sink, Event& event, AsyncIoRole role);

@@ -98,6 +98,7 @@ bool FormatCharacterWidths(InstructionFrame& call, uint64_t localeAddress, bool 
 
 FormatCaptureResult CaptureRuntimeFormat(InstructionFrame& call, Slot* slot, bool leaving)
 {
+    if (call.definition->formatAbsent) return {};
     if (strstr(call.definition->metadata.name, "scanf")) return CaptureRuntimeScan(call, slot, leaving);
     if (call.definition->runtime->IsShellMessage()) return CaptureRuntimeMessage(call, slot, leaving);
     if (call.definition->runtime->IsPromptUser()) return CaptureRuntimePrompt(call, slot, leaving);
@@ -215,7 +216,11 @@ FormatCaptureResult CaptureRuntimeFormat(InstructionFrame& call, Slot* slot, boo
     const bool traceList = definition.argumentCount == 4 &&
         (!_stricmp(module, "wdspxe.dll") || !_stricmp(module, "wdsmc.dll"));
     if (!definition.rawTailStart && strncmp(formatName, "__stdio_common_v", 16) &&
-        strncmp(formatName, "__conio_common_v", 16) && !dbgeng && !listCandidate && !traceList) return {};
+        strncmp(formatName, "__conio_common_v", 16) && !dbgeng && !listCandidate && !traceList)
+    {
+        call.definition->formatAbsent = true;
+        return {};
+    }
     const bool crt = IsFormatCrt(module);
     const bool ucrt = crt && !_strnicmp(module, "ucrt", 4);
     if (crt && !strncmp(name, "_o_", 3)) name += 3;
@@ -239,12 +244,20 @@ FormatCaptureResult CaptureRuntimeFormat(InstructionFrame& call, Slot* slot, boo
         char direct[64]{};
         uint32_t offset = 0;
         while (name[offset] == '_') { direct[offset] = '_'; ++offset; }
-        if (name[offset] != 'v') return {};
+        if (name[offset] != 'v')
+        {
+            call.definition->formatAbsent = true;
+            return {};
+        }
         memcpy(direct + offset, name + offset + 1, nameLength - offset);
         format = findFormat(direct);
         legacyList = true;
     }
-    if (format == std::end(formats)) return {};
+    if (format == std::end(formats))
+    {
+        call.definition->formatAbsent = true;
+        return {};
+    }
     auto selectedFormat = *format;
     if (legacyList) selectedFormat.list = selectedFormat.parameter + 1 + localized;
     format = &selectedFormat;
@@ -668,13 +681,18 @@ FormatCaptureResult CaptureRuntimeFormat(InstructionFrame& call, Slot* slot, boo
 uint32_t CaptureRuntimeTraceMessage(InstructionFrame& call, Slot* slot, bool leaving)
 {
     const auto& metadata = call.definition->metadata;
+    if (call.definition->traceAbsent) return 0;
     const bool listed = !strcmp(metadata.name, "TraceMessageVa") || !strcmp(metadata.name, "EtwTraceMessageVa");
-    if (!listed && strcmp(metadata.name, "TraceMessage") && strcmp(metadata.name, "EtwTraceMessage")) return 0;
-    if (_stricmp(metadata.module, "advapi32.dll") && _stricmp(metadata.module, "kernel32.dll") &&
-        _stricmp(metadata.module, "kernelbase.dll") && _stricmp(metadata.module, "ntdll.dll")) return 0;
     const auto& definition = *call.definition->runtime;
-    if (!definition.signature.supported || definition.argumentCount != (listed ? 5u : 4u) ||
-        definition.rawTailStart != (listed ? 0u : 4u)) return 0;
+    if (!listed && strcmp(metadata.name, "TraceMessage") && strcmp(metadata.name, "EtwTraceMessage") ||
+        _stricmp(metadata.module, "advapi32.dll") && _stricmp(metadata.module, "kernel32.dll") &&
+        _stricmp(metadata.module, "kernelbase.dll") && _stricmp(metadata.module, "ntdll.dll") ||
+        !definition.signature.supported || definition.argumentCount != (listed ? 5u : 4u) ||
+        definition.rawTailStart != (listed ? 0u : 4u))
+    {
+        call.definition->traceAbsent = true;
+        return 0;
+    }
     constexpr uint32_t recognized = 0xfffffff0;
     if (leaving) return recognized;
     const auto start = sizeof(void*) + ExportStackBytes(definition.signature, 4);
@@ -682,7 +700,7 @@ uint32_t CaptureRuntimeTraceMessage(InstructionFrame& call, Slot* slot, bool lea
     auto address = listed ? call.event.arguments[4] : call.stackPointer + start;
     if (!address) return recognized;
     auto header = call.transport->Header();
-    auto available = header->payloadCapacity - slot->event.payloadBytes;
+    auto available = EnsureSlotPayload(slot, header, static_cast<uint32_t>(sizeof(Value)) + header->bufferLimit);
     if (available < sizeof(Value)) return recognized;
     const auto limit = std::min(header->bufferLimit, available - static_cast<uint32_t>(sizeof(Value)));
     uint32_t bytes = 0;

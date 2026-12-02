@@ -30,25 +30,25 @@ struct UnloadedModule
     HMODULE base = nullptr;
     size_t size = 0;
 };
-UnloadedModule ModuleUnloads[ModuleUnloadCapacity];
-std::atomic<SharedHeader*> ModuleHistory = nullptr;
-volatile LONG ModuleHistoryReaders = 0;
-volatile LONG ModulesDirty = 0;
-volatile LONG ModuleNotificationError = 0;
-volatile LONG ModuleRefreshReady = 0;
-volatile LONG LastModuleRefreshError = 0;
+static UnloadedModule ModuleUnloads[ModuleUnloadCapacity];
+static std::atomic<SharedHeader*> ModuleHistory = nullptr;
+static volatile LONG ModuleHistoryReaders = 0;
+static volatile LONG ModulesDirty = 0;
+static volatile LONG ModuleNotificationError = 0;
+static volatile LONG ModuleRefreshReady = 0;
+static volatile LONG LastModuleRefreshError = 0;
 SRWLOCK ModuleChangeLock = SRWLOCK_INIT;
 void* ModuleNotificationCookie = nullptr;
 using LoadDll = NTSTATUS (NTAPI*)(PWSTR, PULONG, PUNICODE_STRING, PHANDLE);
 using UnloadDll = NTSTATUS (NTAPI*)(HMODULE);
 using NotificationCallback = void (CALLBACK*)(ULONG, const ModuleNotification*, void*);
 using RegisterNotifications = NTSTATUS (NTAPI*)(ULONG, NotificationCallback, void*, void**);
-LoadDll OriginalLdrLoadDll = nullptr;
-UnloadDll OriginalLdrUnloadDll = nullptr;
-decltype(&::GetProcAddress) OriginalGetProcAddress = &::GetProcAddress;
-decltype(&::GetProcAddress) OriginalBaseGetProcAddress = nullptr;
+static LoadDll OriginalLdrLoadDll = nullptr;
+static UnloadDll OriginalLdrUnloadDll = nullptr;
+static decltype(&::GetProcAddress) OriginalGetProcAddress = &::GetProcAddress;
+static decltype(&::GetProcAddress) OriginalBaseGetProcAddress = nullptr;
 using GetProcedureForCaller = FARPROC (WINAPI*)(HMODULE, LPCSTR, void*);
-GetProcedureForCaller OriginalGetProcAddressForCaller = nullptr;
+static GetProcedureForCaller OriginalGetProcAddressForCaller = nullptr;
 extern std::atomic<uint64_t> Installed;
 
 struct ProcedureResolution
@@ -61,9 +61,9 @@ struct ProcedureResolution
     std::atomic<bool> retired;
     char name[1];
 };
-std::atomic<ProcedureResolution*> ProcedureResolutions[ProcedureResolutionBuckets]{};
+static std::atomic<ProcedureResolution*> ProcedureResolutions[ProcedureResolutionBuckets]{};
 
-FARPROC CanonicalExportObserver(HMODULE module, LPCSTR name, FARPROC original)
+static FARPROC CanonicalExportObserver(HMODULE module, LPCSTR name, FARPROC original)
 {
     auto error = GetLastError();
     auto status = NativeThreadStatus();
@@ -116,10 +116,11 @@ done:
     return result;
 }
 
-void CALLBACK ObserveModuleChange(ULONG reason, const ModuleNotification* notification, void*)
+static void CALLBACK ObserveModuleChange(ULONG reason, const ModuleNotification* notification, void*)
 {
     if (reason != static_cast<ULONG>(ModuleChangeReason::Load) &&
         reason != static_cast<ULONG>(ModuleChangeReason::Unload)) return;
+    InvalidateStackImageCache();
     InterlockedIncrement(&ModuleHistoryReaders);
     auto header = ModuleHistory.load();
     if (header)
@@ -197,7 +198,7 @@ void ReportModuleError(DWORD error)
     ReleaseSRWLockShared(&CaptureLock);
 }
 
-void WriteHookCoverage(SharedHeader& header)
+static void WriteHookCoverage(SharedHeader& header)
 {
     InterlockedExchange64(&header.installedApis, static_cast<LONGLONG>(Installed.load(std::memory_order_relaxed)));
     header.installedNativeCount = InstalledNativeCount;
@@ -280,21 +281,21 @@ void ProcessModuleChanges()
     capture.Reset();
 }
 
-NTSTATUS NTAPI HookLdrLoadDll(PWSTR path, PULONG flags, PUNICODE_STRING name, PHANDLE module)
+static NTSTATUS NTAPI HookLdrLoadDll(PWSTR path, PULONG flags, PUNICODE_STRING name, PHANDLE module)
 {
     auto result = OriginalLdrLoadDll(path, flags, name, module);
     if (NativeThreadReady() && !ObserverActive) ProcessModuleChanges();
     return result;
 }
 
-NTSTATUS NTAPI HookLdrUnloadDll(HMODULE module)
+static NTSTATUS NTAPI HookLdrUnloadDll(HMODULE module)
 {
     auto result = OriginalLdrUnloadDll(module);
     if (NativeThreadReady() && !ObserverActive) ProcessModuleChanges();
     return result;
 }
 
-FARPROC ResolveProcedure(HMODULE module, LPCSTR name, FARPROC result, void* caller)
+static FARPROC ResolveProcedure(HMODULE module, LPCSTR name, FARPROC result, void* caller)
 {
     if (!result) return result;
 
@@ -341,17 +342,17 @@ FARPROC ResolveProcedure(HMODULE module, LPCSTR name, FARPROC result, void* call
     return result;
 }
 
-FARPROC WINAPI HookGetProcAddress(HMODULE module, LPCSTR name)
+static FARPROC WINAPI HookGetProcAddress(HMODULE module, LPCSTR name)
 {
     return ResolveProcedure(module, name, OriginalGetProcAddress(module, name), _ReturnAddress());
 }
 
-FARPROC WINAPI HookBaseGetProcAddress(HMODULE module, LPCSTR name)
+static FARPROC WINAPI HookBaseGetProcAddress(HMODULE module, LPCSTR name)
 {
     return ResolveProcedure(module, name, OriginalBaseGetProcAddress(module, name), _ReturnAddress());
 }
 
-FARPROC WINAPI HookGetProcAddressForCaller(HMODULE module, LPCSTR name, void* caller)
+static FARPROC WINAPI HookGetProcAddressForCaller(HMODULE module, LPCSTR name, void* caller)
 {
     return ResolveProcedure(module, name, OriginalGetProcAddressForCaller(module, name, caller), caller);
 }
@@ -364,7 +365,7 @@ void AddModuleHooks(std::vector<HookDefinition>& hooks)
     auto add = [&](auto& original, FARPROC address, auto observer)
     {
         auto entry = reinterpret_cast<void*>(observer);
-        if (!address || std::any_of(hooks.begin(), hooks.end(),
+        if (!address || std::ranges::any_of(hooks,
             [&](const auto& hook) { return hook.observer == entry; })) return;
         original = reinterpret_cast<std::remove_reference_t<decltype(original)>>(address);
         hooks.push_back({Api::Count, reinterpret_cast<void**>(&original), entry});

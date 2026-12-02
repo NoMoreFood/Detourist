@@ -3,6 +3,7 @@
 #include <phnt.h>
 #pragma warning(pop)
 #include "CaptureValues.h"
+#include "TransportPool.h"
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -16,8 +17,8 @@
 
 namespace Detourist
 {
-std::atomic_flag MruCaptureGate = ATOMIC_FLAG_INIT;
-uint64_t MruCaptureIdentity = 0;
+static std::atomic_flag MruCaptureGate = ATOMIC_FLAG_INIT;
+static uint64_t MruCaptureIdentity = 0;
 struct MruListInfo
 {
     uint32_t size, maximum, flags;
@@ -31,9 +32,9 @@ struct MruListState
     MruCaptureState state;
     MruListState* next;
 };
-MruListState* MruLists[64]{};
+static MruListState* MruLists[64]{};
 
-void ReleaseMruListState(MruListState* entry)
+static void ReleaseMruListState(MruListState* entry)
 {
 #ifdef DETOURIST_INSTRUCTION_CLIENT
     dr_global_free(entry, sizeof(*entry));
@@ -144,8 +145,69 @@ bool CaptureMruValues(Api api, const Event& event, const MruCaptureState& state,
     return true;
 }
 
+#ifdef DETOURIST_INSTRUCTION_CLIENT
+// Client initialization precedes the runtime's fault handling, so each probe would otherwise be a system call.
+struct InitialReadWindow
+{
+    uintptr_t base;
+    size_t size;
+    std::byte bytes[64 * 1024];
+};
+// Modest windows keep the client image small, since its size shifts the application's address layout.
+static InitialReadWindow InitialReadWindows[2]{};
+static uint32_t NextInitialReadWindow = 0;
+static bool InitialReadsActive = false;
+
+void SetInitialCaptureReads(bool active)
+{
+    InitialReadsActive = active;
+    for (auto& window : InitialReadWindows) window.size = 0;
+}
+
+static bool ReadInitialCaptureMemory(const void* source, void* destination, size_t bytes)
+{
+    const auto address = reinterpret_cast<uintptr_t>(source);
+    for (uint32_t index = 0; index < std::size(InitialReadWindows); ++index)
+    {
+        const auto& window = InitialReadWindows[index];
+        if (address >= window.base && bytes <= window.size && address - window.base <= window.size - bytes)
+        {
+            memcpy(destination, window.bytes + (address - window.base), bytes);
+            NextInitialReadWindow = index ^ 1;
+            return true;
+        }
+    }
+
+    // Windows cover only read-only image regions: other memory can change or hold guard pages a wide read would trip.
+    dr_mem_info_t region{};
+    if (!dr_query_memory_ex(static_cast<const unsigned char*>(source), &region) || region.type != DR_MEMTYPE_IMAGE ||
+        !(region.prot & DR_MEMPROT_READ) || (region.prot & (DR_MEMPROT_WRITE | DR_MEMPROT_GUARD)))
+        return dr_safe_read(source, bytes, destination, nullptr);
+
+    // Two windows follow export tables and their name strings; a miss replaces the older one.
+    auto& window = InitialReadWindows[NextInitialReadWindow];
+    NextInitialReadWindow ^= 1;
+    const auto regionStart = reinterpret_cast<uintptr_t>(region.base_pc);
+    window.base = std::max(address & ~uintptr_t{0xFFF}, regionStart);
+    window.size = 0;
+    const auto offset = address - window.base;
+    const auto span = std::min<uintptr_t>(sizeof(window.bytes), regionStart + region.size - window.base);
+    if (bytes <= span && offset <= span - bytes &&
+        dr_safe_read(reinterpret_cast<void*>(window.base), span, window.bytes, nullptr))
+    {
+        window.size = span;
+        memcpy(destination, window.bytes + offset, bytes);
+        return true;
+    }
+    return dr_safe_read(source, bytes, destination, nullptr);
+}
+#endif
+
 bool ReadCaptureMemory(const void* source, void* destination, size_t bytes)
 {
+#ifdef DETOURIST_INSTRUCTION_CLIENT
+    if (InitialReadsActive) return ReadInitialCaptureMemory(source, destination, bytes);
+#endif
 #ifndef _WIN64
     // Keep WOW64 memory probes outside the application's exception dispatch.
     SIZE_T copied = 0;
@@ -214,13 +276,13 @@ uint32_t CopyValue(Slot* slot, SharedHeader* header, uint32_t parameter, ValueKi
     uint64_t address, uint64_t length, ValueCopyOptions options)
 {
     if (!address) return 0;
-    auto available = header->payloadCapacity - slot->event.payloadBytes;
+    uint32_t limit = kind == ValueKind::Stack ? MaximumStack * sizeof(uint64_t) : header->bufferLimit;
+    uint32_t desired = static_cast<uint32_t>(std::min<uint64_t>(length, limit));
+    auto available = EnsureSlotPayload(slot, header, static_cast<uint32_t>(sizeof(Value)) + desired);
     if (available < sizeof(Value)) return 0;
     auto output = Transport::Payload(slot) + slot->event.payloadBytes;
     Value value{parameter, kind, options.flags, 0, length};
-    uint32_t limit = kind == ValueKind::Stack ? MaximumStack * sizeof(uint64_t) : header->bufferLimit;
-    uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(length, limit));
-    count = std::min(count, available - static_cast<uint32_t>(sizeof(Value)));
+    uint32_t count = std::min(desired, available - static_cast<uint32_t>(sizeof(Value)));
 
     // Read only the requested bounded memory while it belongs to this invocation.
     if (options.terminated)

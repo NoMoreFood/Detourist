@@ -33,14 +33,14 @@ public:
     Transport& operator=(const Transport&) = delete;
     void Create(const std::wstring& name, uint32_t processId, uint32_t bufferLimit, uint32_t stackDepth,
         uint64_t captureMask, bool followChildren, const std::wstring& catalogName = {});
-    bool Open(const std::wstring& name, uint32_t processId = 0, bool bindCatalog = true);
-    bool Open(uint64_t captureIdentity, bool bindCatalog = true);
-    bool Open(HANDLE mapping, uint64_t captureIdentity, bool bindCatalog = true);
+    [[nodiscard]] bool Open(const std::wstring& name, uint32_t processId = 0, bool bindCatalog = true);
+    [[nodiscard]] bool Open(uint64_t captureIdentity, bool bindCatalog = true);
+    [[nodiscard]] bool Open(HANDLE mapping, uint64_t captureIdentity, bool bindCatalog = true);
     TransportHandles DuplicateTo(HANDLE process, HANDLE startupThread = nullptr) const;
     static void CloseRemote(HANDLE process, const TransportHandles& handles);
-    Slot* Acquire();
+    [[nodiscard]] Slot* Acquire();
     void Publish(Slot* slot);
-    bool Read(Record& record);
+    [[nodiscard]] bool Read(Record& record);
     // Borrowed records remain valid until their consumer returns.
     template<class Consumer>
     uint32_t ReadBatch(uint32_t limit, const Consumer& consume)
@@ -50,7 +50,17 @@ public:
             (*static_cast<const Consumer*>(context))(record);
         });
     }
-    bool CollectorAlive() const;
+    // Recovers entries still deferred by threads that a process exit terminated mid-call; call after the
+    // producing process has exited and ReadBatch has drained the queue.
+    template<class Consumer>
+    uint32_t ReadAbandoned(const Consumer& consume)
+    {
+        return ReadAbandoned(&consume, [](const void* context, const RecordView& record)
+        {
+            (*static_cast<const Consumer*>(context))(record);
+        });
+    }
+    [[nodiscard]] bool CollectorAlive() const;
     LONG RequestThreadIds(DWORD* ids, DWORD capacity, DWORD* count) noexcept;
     void ServiceThreadIds(HANDLE process, DWORD pid) noexcept;
     void Stop();
@@ -63,12 +73,16 @@ public:
     HANDLE BreakEvent() const { return break_.get(); }
     HANDLE BootstrapReleaseEvent() const { return bootstrapRelease_.get(); }
     HANDLE StartupThread() const { return startupThread_.get(); }
-    static std::byte* Payload(Slot* slot) { return reinterpret_cast<std::byte*>(slot) + sizeof(Slot); }
+    static std::byte* Payload(Slot* slot)
+    {
+        return reinterpret_cast<std::byte*>(slot) + sizeof(Slot) + slot->bufferDelta + slot->payloadOffset;
+    }
 private:
-    bool BindEvents(bool create);
-    bool Map(uint32_t processId, uint64_t captureIdentity = 0);
-    bool MapCatalog(bool bindCatalog);
+    [[nodiscard]] bool BindEvents(bool create);
+    [[nodiscard]] bool Map(uint32_t processId, uint64_t captureIdentity = 0);
+    [[nodiscard]] bool MapCatalog(bool bindCatalog);
     uint32_t ReadBatch(uint32_t limit, const void* context, void (*consume)(const void*, const RecordView&));
+    uint32_t ReadAbandoned(const void* context, void (*consume)(const void*, const RecordView&));
     SharedHeader* header_ = nullptr;
     uint32_t readHead_ = 0;
     std::wstring name_;
