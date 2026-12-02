@@ -29,11 +29,11 @@ struct ObservedComTable
     std::array<void*, UnknownSlotCount> prefix{};
     uint64_t generation = 0;
 };
-std::array<ObservedComTable, ObservedComTableCapacity> ObservedComTables{};
-std::atomic<uint64_t> NextComGeneration = 0;
+static std::array<ObservedComTable, ObservedComTableCapacity> ObservedComTables{};
+static std::atomic<uint64_t> NextComGeneration = 0;
 volatile LONG ObservedComActive = 0;
 
-ObservedComTable FindObservedComTable(void* table)
+static ObservedComTable FindObservedComTable(void* table)
 {
     auto hash = (reinterpret_cast<uintptr_t>(table) >> 3) % ObservedComTables.size();
     ObservedComTable observed{};
@@ -48,7 +48,7 @@ ObservedComTable FindObservedComTable(void* table)
     return observed;
 }
 
-bool PlainObservedTable(void** table)
+static bool PlainObservedTable(void** table)
 {
     auto observed = FindObservedComTable(table);
     auto contract = observed.table ? RuntimeInterfaceFor(observed.iid) : nullptr;
@@ -66,7 +66,7 @@ void ForgetComTables(const module_data_t* module)
     dr_mutex_unlock(DefinitionLock);
 }
 
-bool ReadComMemory(uint64_t address, void* destination, size_t bytes)
+static bool ReadComMemory(uint64_t address, void* destination, size_t bytes)
 {
     if (!address || address > UINTPTR_MAX - bytes) return false;
     auto cursor = static_cast<uintptr_t>(address);
@@ -90,7 +90,7 @@ template<class Type> bool ComValue(uint64_t address, Type& value)
     return ReadComMemory(address, &value, sizeof(value));
 }
 
-bool ComMethod(void** table, uint32_t slot, dr_mem_info_t& entries, dr_mem_info_t& code, void*& method)
+static bool ComMethod(void** table, uint32_t slot, dr_mem_info_t& entries, dr_mem_info_t& code, void*& method)
 {
     // Successive slots and their methods usually share one data and one code region, so each is queried once.
     auto covers = [](const dr_mem_info_t& region, const void* address, size_t bytes)
@@ -108,7 +108,7 @@ bool ComMethod(void** table, uint32_t slot, dr_mem_info_t& entries, dr_mem_info_
         (dr_query_memory_ex(static_cast<const byte*>(method), &code) && (code.prot & DR_MEMPROT_EXEC));
 }
 
-bool ComTablePrefix(void* table, uint32_t slots, std::array<void*, UnknownSlotCount>& prefix)
+static bool ComTablePrefix(void* table, uint32_t slots, std::array<void*, UnknownSlotCount>& prefix)
 {
     return slots && ReadComMemory(reinterpret_cast<uint64_t>(table), prefix.data(),
         std::min<size_t>(slots, prefix.size()) * sizeof(void*));
@@ -127,7 +127,7 @@ ExportSignature ComSignature(Api api)
     return IsComApi(api) ? signatures[static_cast<uint32_t>(api) - ComApiStart] : ExportSignature{};
 }
 
-Api InterfaceApi(const GUID& iid, uint32_t slot)
+static Api InterfaceApi(const GUID& iid, uint32_t slot)
 {
     if (slot < UnknownSlotCount)
     {
@@ -151,7 +151,7 @@ Api InterfaceApi(const GUID& iid, uint32_t slot)
     return Api::Count;
 }
 
-void ObserveInstructionTable(void** table, const GUID& iid, bool provisional = false,
+static void ObserveInstructionTable(void** table, const GUID& iid, bool provisional = false,
     const char* typeName = nullptr, uint32_t limit = 0, void* rttiLocator = nullptr)
 {
     auto count = iid == __uuidof(IUnknown) ? UnknownSlotCount : iid == __uuidof(IClassFactory) ? 5u :
@@ -175,7 +175,7 @@ void ObserveInstructionTable(void** table, const GUID& iid, bool provisional = f
     }
 }
 
-void ObserveInstructionInterface(void* instance, const GUID& iid)
+static void ObserveInstructionInterface(void* instance, const GUID& iid)
 {
     void** table = nullptr;
     if (!instance || !ComValue(reinterpret_cast<uint64_t>(instance), table) || !table) return;
@@ -374,7 +374,7 @@ bool ConfirmQueryInterface(InstructionFrame& call)
     return true;
 }
 
-bool ReadRttiTypeName(const module_data_t* module, uint64_t extent, uint32_t type, char* name, size_t capacity)
+static bool ReadRttiTypeName(const module_data_t* module, uint64_t extent, uint32_t type, char* name, size_t capacity)
 {
     // Resolve qualified interfaces and C++/WinRT ABI projections without loading symbols or calling target code.
     auto rva = uint64_t{type} + 2 * sizeof(void*);
@@ -455,7 +455,7 @@ struct RttiBase
 
 enum class RttiInterface { None, Deferred, Resolved };
 
-RttiInterface IdentifyImageInterface(const module_data_t* module, uint64_t extent, const RttiLocator& locator,
+static RttiInterface IdentifyImageInterface(const module_data_t* module, uint64_t extent, const RttiLocator& locator,
     uint64_t instance, GUID& iid, char* typeName, size_t capacity)
 {
     RttiHierarchy hierarchy{};
@@ -621,13 +621,13 @@ void DiscoverImageInterfaces(const module_data_t* module, uint64_t sections, uin
     dr_global_free(buffer, chunk + sizeof(RttiLocator));
 }
 
-void ObserveInstructionOutput(uint64_t output, const GUID& iid)
+static void ObserveInstructionOutput(uint64_t output, const GUID& iid)
 {
     void* instance = nullptr;
     if (ComValue(output, instance)) ObserveInstructionInterface(instance, iid);
 }
 
-void ObserveInstructionMultiQi(uint64_t count, uint64_t address)
+static void ObserveInstructionMultiQi(uint64_t count, uint64_t address)
 {
     // Activation can return distinct interfaces and individual HRESULTs in one output array.
     count = std::min<uint64_t>(count, MaxMultiQiCount);

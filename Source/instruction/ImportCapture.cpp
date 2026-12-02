@@ -38,21 +38,21 @@ struct RejectedImport
     void* address;
     app_pc importer;
 };
-ImportOrigin* ImportOrigins[ImportBuckets]{};
-NonImportCaller NonImportCallers[NonImportBuckets]{};
+static ImportOrigin* ImportOrigins[ImportBuckets]{};
+static NonImportCaller NonImportCallers[NonImportBuckets]{};
 // Import contracts are immutable for a loaded image, so a rejected call site is not rescanned.
-RejectedImport RejectedImports[NonImportBuckets]{};
-uint64_t ImportEpoch = 0;
-uint32_t ImportOriginCount = 0;
+static RejectedImport RejectedImports[NonImportBuckets]{};
+static uint64_t ImportEpoch = 0;
+static uint32_t ImportOriginCount = 0;
 
-bool ImportImageRead(const module_data_t& module, uint64_t rva, void* output, size_t bytes)
+static bool ImportImageRead(const module_data_t& module, uint64_t rva, void* output, size_t bytes)
 {
     auto extent = static_cast<uint64_t>(module.end - module.start);
     return rva < extent && bytes <= extent - rva &&
         ReadCaptureMemory(module.start + rva, output, bytes);
 }
 
-bool ImportImageHeaders(const module_data_t& module, IMAGE_NT_HEADERS& image)
+static bool ImportImageHeaders(const module_data_t& module, IMAGE_NT_HEADERS& image)
 {
     IMAGE_DOS_HEADER dos{};
     return ImportImageRead(module, 0, &dos, sizeof(dos)) && dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0 &&
@@ -82,14 +82,14 @@ bool ReadInstructionString(const char* source, char* output, size_t capacity)
     return false;
 }
 
-bool ImportImageString(const module_data_t& module, uint64_t rva, char* output, size_t capacity)
+static bool ImportImageString(const module_data_t& module, uint64_t rva, char* output, size_t capacity)
 {
     auto extent = static_cast<uint64_t>(module.end - module.start);
     return rva < extent && ReadInstructionString(reinterpret_cast<const char*>(module.start + rva),
         output, static_cast<size_t>(std::min<uint64_t>(capacity, extent - rva)));
 }
 
-app_pc ImportExportAddress(const char* library, const char* name, DWORD ordinal, app_pc& provider)
+static app_pc ImportExportAddress(const char* library, const char* name, DWORD ordinal, app_pc& provider)
 {
     auto module = dr_lookup_module_by_name(library);
     if (!module) return nullptr;
@@ -150,7 +150,7 @@ app_pc ImportExportAddress(const char* library, const char* name, DWORD ordinal,
     return result;
 }
 
-bool ImportOrdinalName(const char* library, DWORD ordinal, char* name, size_t capacity)
+static bool ImportOrdinalName(const char* library, DWORD ordinal, char* name, size_t capacity)
 {
     auto module = dr_lookup_module_by_name(library);
     if (!module) return false;
@@ -193,7 +193,7 @@ bool ImportOrdinalName(const char* library, DWORD ordinal, char* name, size_t ca
     return found;
 }
 
-bool ImportSlotContract(const module_data_t& module, uint64_t slot, void* address,
+static bool ImportSlotContract(const module_data_t& module, uint64_t slot, void* address,
     char* library, size_t libraryBytes, char* name, size_t nameBytes,
     const RuntimeExport*& runtime, Api& typed, app_pc& provider)
 {
@@ -263,7 +263,8 @@ bool ImportSlotContract(const module_data_t& module, uint64_t slot, void* addres
     return false;
 }
 
-bool ImportGuardDispatch(const module_data_t& module, uint64_t slot)
+#ifdef _WIN64
+static bool ImportGuardDispatch(const module_data_t& module, uint64_t slot)
 {
     IMAGE_NT_HEADERS image{};
     if (!ImportImageHeaders(module, image) ||
@@ -280,21 +281,20 @@ bool ImportGuardDispatch(const module_data_t& module, uint64_t slot)
         config.GuardXFGDispatchFunctionPointer == slot;
 }
 
-int ImportRegister(reg_id_t reg)
+static int ImportRegister(reg_id_t reg)
 {
     constexpr reg_id_t registers[]{DR_REG_XAX, DR_REG_XCX, DR_REG_XDX, DR_REG_XBX, DR_REG_XSP, DR_REG_XBP,
         DR_REG_XSI, DR_REG_XDI,
-#ifdef _WIN64
         DR_REG_R8, DR_REG_R9, DR_REG_R10, DR_REG_R11, DR_REG_R12, DR_REG_R13,
         DR_REG_R14, DR_REG_R15
-#endif
     };
     for (uint32_t index = 0; index < std::size(registers); ++index)
         if (reg_overlap(reg, registers[index])) return static_cast<int>(index);
     return -1;
 }
+#endif
 
-uint64_t ImportRegisterSlot(const module_data_t& module, uint64_t caller)
+static uint64_t ImportRegisterSlot(const module_data_t& module, uint64_t caller)
 {
 #ifndef _WIN64
     (void)module; (void)caller;

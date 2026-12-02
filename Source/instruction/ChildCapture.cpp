@@ -8,7 +8,7 @@
 
 namespace Detourist
 {
-void ChildDelay()
+static void ChildDelay()
 {
     LARGE_INTEGER delay{};
     delay.QuadPart = NtRelativeMilliseconds(1);

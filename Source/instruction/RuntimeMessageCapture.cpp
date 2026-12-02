@@ -125,7 +125,7 @@ FormatCaptureResult CaptureRuntimeMessage(InstructionFrame& call, Slot* slot, bo
         return true;
     };
     uint64_t arguments[MaximumArguments]{};
-    std::copy(std::begin(call.event.arguments), std::end(call.event.arguments), arguments);
+    std::ranges::copy(call.event.arguments, arguments);
     auto parse = [&](bool evaluating)
     {
         if (!read()) return false;
@@ -250,7 +250,7 @@ FormatCaptureResult CaptureRuntimeMessage(InstructionFrame& call, Slot* slot, bo
     }
     cached = position = 0;
     next = first;
-    std::fill(std::begin(extents), std::end(extents), 0);
+    std::ranges::fill(extents, 0);
 #endif
     if (!parse(true)) return {};
 #ifndef _WIN64

@@ -22,7 +22,7 @@ FormatCaptureResult CaptureRuntimeScan(InstructionFrame& call, Slot* slot, bool 
         {"__stdio_common_vsscanf", 3, 5, false}, {"__stdio_common_vswscanf", 3, 5, true},
         {"__stdio_common_vfscanf", 2, 4, false}, {"__stdio_common_vfwscanf", 2, 4, true},
         {"__conio_common_vcscanf", 1, 3, false}, {"__conio_common_vcwscanf", 1, 3, true}};
-    auto entry = std::find_if(std::begin(common), std::end(common), [&](const auto& item)
+    auto entry = std::ranges::find_if(common, [&](const auto& item)
         { return !strcmp(name, item.name); });
     if (entry != std::end(common))
     {
@@ -50,7 +50,7 @@ FormatCaptureResult CaptureRuntimeScan(InstructionFrame& call, Slot* slot, bool 
             {"scanf", 0, false}, {"wscanf", 0, true}, {"cscanf", 0, false}, {"cwscanf", 0, true},
             {"fscanf", 1, false}, {"fwscanf", 1, true}, {"sscanf", 1, false}, {"swscanf", 1, true},
             {"snscanf", 2, false}, {"snwscanf", 2, true}};
-        auto selected = std::find_if(std::begin(direct), std::end(direct), [&](const auto& item)
+        auto selected = std::ranges::find_if(direct, [&](const auto& item)
             { return !strcmp(function, item.name); });
         if (selected == std::end(direct)) return {};
         format = selected->format;
@@ -218,12 +218,7 @@ FormatCaptureResult CaptureRuntimeScan(InstructionFrame& call, Slot* slot, bool 
             {.terminated = string && !destinationBuffer, .unknownExtent = uncertain,
              .flags = flags | (uncertain ? Truncated : 0u)});
     }
-    if (!listed)
-    {
-        const auto available = count < 32 ? (uint32_t{1} << count) - 1 : UINT32_MAX;
-        const auto consumed = next < 32 ? (uint32_t{1} << next) - 1 : UINT32_MAX;
-        recognized |= available & ~consumed;
-    }
+    if (!listed) recognized |= FormatCaptureResult::ArgumentMask(next, count);
     return {recognized, static_cast<uint8_t>(format + 1), static_cast<uint8_t>(listed ? list + 1 : 0),
         static_cast<uint8_t>(next), true};
 }

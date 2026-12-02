@@ -12,10 +12,10 @@ struct InstructionChannel
     HANDLE catalogSection = nullptr;
     void* catalogMemory = nullptr;
     CatalogView catalog;
-    bool Open(uint64_t mapping, uint64_t captureIdentity);
+    [[nodiscard]] bool Open(uint64_t mapping, uint64_t captureIdentity);
     void Close();
-    bool CollectorAlive() const;
-    Slot* Acquire();
+    [[nodiscard]] bool CollectorAlive() const;
+    [[nodiscard]] Slot* Acquire();
     void Publish(Slot* slot);
     SharedHeader* Header() const { return header; }
     const CatalogView& Catalog() const { return catalog; }

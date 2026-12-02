@@ -14,7 +14,7 @@
 
 namespace Detourist
 {
-std::vector<BYTE> WindowSyscallStackBytes()
+static std::vector<BYTE> WindowSyscallStackBytes()
 {
     // The installed kernel image publishes the stack-byte count for each win32u service.
     wchar_t system[MAX_PATH]{};
@@ -67,7 +67,7 @@ std::vector<BYTE> WindowSyscallStackBytes()
     return {base + tableRva, base + tableRva + limit};
 }
 
-const std::string& SystemSyscallTable()
+static const std::string& SystemSyscallTable()
 {
     static const std::string cached = []
     {
@@ -125,7 +125,7 @@ const std::string& SystemSyscallTable()
                     !(address >= directory.VirtualAddress && address < directory.VirtualAddress + directory.Size))
                     starts.push_back(address);
             }
-            std::sort(starts.begin(), starts.end());
+            std::ranges::sort(starts);
             starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
             for (DWORD index = 0; index < exports->NumberOfNames; ++index)
             {
@@ -135,7 +135,7 @@ const std::string& SystemSyscallTable()
                 auto address = functions[ordinals[index]];
                 if (address >= directory.VirtualAddress && address < directory.VirtualAddress + directory.Size ||
                     address >= nt->OptionalHeader.SizeOfImage) continue;
-                auto following = std::upper_bound(starts.begin(), starts.end(), address);
+                auto following = std::ranges::upper_bound(starts, address);
                 auto available = (following == starts.end() ? nt->OptionalHeader.SizeOfImage : *following) - address;
                 auto limit = std::min<DWORD>(32, available);
                 auto code = reinterpret_cast<const BYTE*>(base + address);
@@ -162,10 +162,7 @@ const std::string& SystemSyscallTable()
                 }
             }
         }
-        auto discriminator = std::find_if(numbers.begin(), numbers.end(), [](const auto& value)
-        {
-            return value.name == "NtGetContextThread";
-        });
+        auto discriminator = std::ranges::find(numbers, "NtGetContextThread", &Number::name);
         if (discriminator == numbers.end()) throw std::runtime_error("Cannot resolve this system's syscall numbers.");
         std::ostringstream text;
         text << "DrSyscall Number File\n1\nNtGetContextThread\nSTART=0x" << std::hex << discriminator->service << "\n";

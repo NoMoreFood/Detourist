@@ -18,7 +18,7 @@ struct LocaleInstruction
     app_pc next = nullptr, target = nullptr;
 };
 
-bool ReadLocaleInstruction(void* context, app_pc address, LocaleInstruction& result)
+static bool ReadLocaleInstruction(void* context, app_pc address, LocaleInstruction& result)
 {
     byte code[MaxX86InstructionBytes]{};
     if (!ReadCaptureMemory(address, code, sizeof(code))) return false;
@@ -44,7 +44,7 @@ bool ReadLocaleInstruction(void* context, app_pc address, LocaleInstruction& res
     return valid && result.opcode != OP_int3;
 }
 
-bool ReadLocaleThreadSlot(void* context, uint32_t index, bool fiber, void*& value)
+static bool ReadLocaleThreadSlot(void* context, uint32_t index, bool fiber, void*& value)
 {
     auto module = dr_lookup_module_by_name("ntdll.dll");
     const auto read = reinterpret_cast<NTSTATUS (NTAPI *)(ULONG, void**)>(
@@ -71,7 +71,7 @@ bool ReadLocaleThreadSlot(void* context, uint32_t index, bool fiber, void*& valu
     return valid;
 }
 
-bool LocaleThreadAccessor(void* context, app_pc address, bool& fiber)
+static bool LocaleThreadAccessor(void* context, app_pc address, bool& fiber)
 {
     constexpr const char* names[]{"FlsGetValue", "FlsGetValue2", "TlsGetValue", "TlsGetValue2"};
     app_pc expected[9]{};
@@ -128,7 +128,7 @@ bool LocaleThreadAccessor(void* context, app_pc address, bool& fiber)
     return false;
 }
 
-bool FindLocaleThreadSlot(void* context, app_pc address, app_pc start, app_pc end,
+static bool FindLocaleThreadSlot(void* context, app_pc address, app_pc start, app_pc end,
     uint32_t& index, bool& fiber, uint32_t& stride, uint32_t depth = 0)
 {
     if (depth == 6 || address < start || address >= end) return false;
@@ -182,7 +182,7 @@ bool FindLocaleThreadSlot(void* context, app_pc address, app_pc start, app_pc en
     return false;
 }
 
-bool FindLocaleState(void* context, app_pc address, app_pc start, app_pc end,
+static bool FindLocaleState(void* context, app_pc address, app_pc start, app_pc end,
     app_pc& enabled, app_pc& index, bool& direct, uint32_t depth = 0)
 {
     if (depth == 4 || address < start || address >= end) return false;

@@ -22,7 +22,7 @@ bool IsFormatCrt(const char* module)
     constexpr const char* crtModules[]{"ntdll.dll", "msvcrt.dll", "ucrtbase.dll", "ucrtbased.dll",
         "ucrtbase_clr0400.dll", "msvcr80.dll", "msvcr90.dll", "msvcr100.dll", "msvcr110.dll", "msvcr120.dll",
         "msvcr120_clr0400.dll"};
-    return std::any_of(std::begin(crtModules), std::end(crtModules), [&](const auto* candidate)
+    return std::ranges::any_of(crtModules, [&](const auto* candidate)
     {
         return !_stricmp(module, candidate);
     });
@@ -226,7 +226,7 @@ FormatCaptureResult CaptureRuntimeFormat(InstructionFrame& call, Slot* slot, boo
     if (crt && !strncmp(name, "_o_", 3)) name += 3;
     auto findFormat = [&](const char* function)
     {
-        return std::find_if(std::begin(formats), std::end(formats), [&](const auto& item)
+        return std::ranges::find_if(formats, [&](const auto& item)
         {
             return (!strcmp(item.module, "$crt") ? crt : !strcmp(item.module, "$ucrt") ? ucrt :
                 !strcmp(item.module, "$dbgeng") ? dbgeng :
@@ -270,20 +270,19 @@ FormatCaptureResult CaptureRuntimeFormat(InstructionFrame& call, Slot* slot, boo
     const bool debug = !_stricmp(module, "ntdll.dll") && (!strcmp(name, "DbgPrint") || !strcmp(name, "DbgPrintEx"));
     auto address = call.event.arguments[format->parameter];
 
+    const uint32_t first = listed ? 0 : definition.rawTailStart;
+    const uint32_t count = listed ? MaximumArguments : call.definition->metadata.argumentCount;
+
     // Debug reports accept a null format without consuming variable arguments.
     if (!address && crt && strstr(name, "CrtDbgReport"))
     {
-        const auto count = call.definition->metadata.argumentCount;
-        const auto consumed = listed ? 0u : definition.rawTailStart;
-        const auto available = count < 32 ? (uint32_t{1} << count) - 1 : UINT32_MAX;
-        const auto prefix = consumed < 32 ? (uint32_t{1} << consumed) - 1 : UINT32_MAX;
-        return {listed ? 0u : available & ~prefix, static_cast<uint8_t>(format->parameter + 1),
-            static_cast<uint8_t>(listed ? format->list + 1 : 0), static_cast<uint8_t>(consumed), true};
+        return {listed ? 0u : FormatCaptureResult::ArgumentMask(first, count),
+            static_cast<uint8_t>(format->parameter + 1),
+            static_cast<uint8_t>(listed ? format->list + 1 : 0), static_cast<uint8_t>(first), true};
     }
     if (address < MinimumUserAddress || address >= MaximumUserAddress - MaxFormatStringBytes) return {};
     const uint32_t width = format->wide ? sizeof(wchar_t) : sizeof(char);
-    uint32_t position = 0, next = listed ? 0 : definition.rawTailStart, recognized = 0;
-    const uint32_t count = listed ? MaximumArguments : call.definition->metadata.argumentCount;
+    uint32_t position = 0, recognized = 0;
     const bool defaultWide = format->wide && (!common || call.event.arguments[0] & 4);
     uint8_t characterWidths[256]{};
     bool localeReady = false, localeUtf8 = false;
@@ -302,7 +301,6 @@ FormatCaptureResult CaptureRuntimeFormat(InstructionFrame& call, Slot* slot, boo
         const auto bytes = std::max<uint32_t>(sizeof(void*), argumentWidths[index]);
         if (validating) { result = 0; return true; }
         if (!listed && leaving) { result = call.event.arguments[index]; return true; }
-        const auto first = listed ? 0u : definition.rawTailStart;
         auto pointer = listed ? call.event.arguments[format->list] :
             call.stackPointer + sizeof(void*) + ExportStackBytes(definition.signature, first);
         for (uint32_t argument = first; argument < index; ++argument)
@@ -328,7 +326,6 @@ FormatCaptureResult CaptureRuntimeFormat(InstructionFrame& call, Slot* slot, boo
             reinterpret_cast<void*>(address + uint64_t{position++} * width), &character, width);
     };
     const bool positionalProvider = !format->legacy && (crt || ucrt) && strstr(name, "printf_p");
-    const uint32_t first = listed ? 0 : definition.rawTailStart;
     uint16_t contracts[MaximumArguments];
     uint64_t extents[MaximumArguments];
     if (positionalProvider)
@@ -336,16 +333,13 @@ FormatCaptureResult CaptureRuntimeFormat(InstructionFrame& call, Slot* slot, boo
         memset(contracts, 0, sizeof(contracts));
         memset(extents, 0, sizeof(extents));
     }
-    uint32_t mode = 0;
     auto failure = [&]() { return FormatCaptureResult{validating ? 0u : recognized}; };
     for (uint32_t pass = 0; pass < (positionalProvider ? 2u : 1u); ++pass)
     {
         validating = positionalProvider && pass == 0;
         position = 0;
-        next = first;
         recognized = 0;
-        mode = 0;
-        uint32_t used = 0, capturedData = 0;
+        uint32_t next = first, mode = 0, used = 0, capturedData = 0;
         if (!read()) return {};
         while (character)
         {
@@ -540,7 +534,7 @@ FormatCaptureResult CaptureRuntimeFormat(InstructionFrame& call, Slot* slot, boo
                     ? FormatIntegerBase + integerBytes + (modifier == 'I' ? 16u : 0u)
                     : FormatFloatingContract);
             const uint32_t indices[]{widthIndex, precisionIndex, argument};
-            for (uint32_t role = 0; role < 3; ++role)
+            for (uint32_t role = 0; role < std::size(indices); ++role)
             {
                 auto index = indices[role];
                 if (index == UINT32_MAX) continue;
@@ -548,19 +542,17 @@ FormatCaptureResult CaptureRuntimeFormat(InstructionFrame& call, Slot* slot, boo
                 if (mode == 2 && contracts[index] && contracts[index] != type) return failure();
                 if (validating) contracts[index] = type;
                 used |= uint32_t{1} << index;
+                next = std::max(next, index + 1);
             }
             auto stringBytes = precision == UINT64_MAX ? UINT64_MAX : precision * (wideValue ? 2u : 1u);
-            if (validating && string) extents[argument] = std::max(extents[argument], stringBytes);
             if (validating)
             {
-                next = std::max(next, argument + 1);
-                if (widthIndex != UINT32_MAX) next = std::max(next, widthIndex + 1);
-                if (precisionIndex != UINT32_MAX) next = std::max(next, precisionIndex + 1);
+                if (string) extents[argument] = std::max(extents[argument], stringBytes);
                 if (!read()) return failure();
                 continue;
             }
             if (written && !leaving) call.formatOutputs = true;
-            for (auto index : {widthIndex, precisionIndex, argument})
+            for (auto index : indices)
             {
                 if (index == UINT32_MAX || recognized & (uint32_t{1} << index)) continue;
                 recognized |= uint32_t{1} << index;
@@ -650,28 +642,15 @@ FormatCaptureResult CaptureRuntimeFormat(InstructionFrame& call, Slot* slot, boo
                 }
                 capturedData |= uint32_t{1} << argument;
             }
-            next = std::max(next, argument + 1);
-            if (widthIndex != UINT32_MAX) next = std::max(next, widthIndex + 1);
-            if (precisionIndex != UINT32_MAX) next = std::max(next, precisionIndex + 1);
             if (!read()) return failure();
         }
 
         // Positional formats require every slot up to their largest referenced position.
-        if (mode == 2)
-        {
-            auto available = next < 32 ? (uint32_t{1} << next) - 1 : UINT32_MAX;
-            auto prefix = first ? (uint32_t{1} << first) - 1 : 0u;
-            if (used != (available & ~prefix)) return failure();
-        }
+        if (mode == 2 && used != FormatCaptureResult::ArgumentMask(first, next)) return failure();
         if (validating) continue;
 
         // A terminating format establishes the consumed prefix; unsupported or unreadable formats retain raw fallback.
-        if (!listed)
-        {
-            auto available = count < 32 ? (uint32_t{1} << count) - 1 : UINT32_MAX;
-            auto consumed = next < 32 ? (uint32_t{1} << next) - 1 : UINT32_MAX;
-            recognized |= available & ~consumed;
-        }
+        if (!listed) recognized |= FormatCaptureResult::ArgumentMask(next, count);
         return {recognized, static_cast<uint8_t>(format->parameter + 1),
             static_cast<uint8_t>(listed ? format->list + 1 : 0), static_cast<uint8_t>(next), true};
     }

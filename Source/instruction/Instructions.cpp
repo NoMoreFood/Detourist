@@ -22,14 +22,14 @@ constexpr uint32_t SpilledComScanLimit = 16;
 constexpr uint32_t QuerySiteBits = 12;
 
 constinit InstructionChannel InstructionTransport{};
-std::array<std::atomic<InstructionDefinition*>, SyscallTableCapacity> InstructionDefinitions{};
-std::array<std::atomic<InstructionDefinition*>, SyscallTableCapacity> NativeBoundaries{};
-char SyscallNames[SyscallTableCapacity][MaxSyscallNameBytes]{};
-uint32_t SyscallNumbers[SyscallTableCapacity]{};
-uint8_t SyscallRawCounts[SyscallTableCapacity]{};
-bool SyscallContinuations[SyscallTableCapacity]{};
-bool SyscallInvalidatesStack[SyscallTableCapacity]{};
-AsyncIoRole SyscallAsyncRoles[SyscallTableCapacity]{};
+static std::array<std::atomic<InstructionDefinition*>, SyscallTableCapacity> InstructionDefinitions{};
+static std::array<std::atomic<InstructionDefinition*>, SyscallTableCapacity> NativeBoundaries{};
+static char SyscallNames[SyscallTableCapacity][MaxSyscallNameBytes]{};
+static uint32_t SyscallNumbers[SyscallTableCapacity]{};
+static uint8_t SyscallRawCounts[SyscallTableCapacity]{};
+static bool SyscallContinuations[SyscallTableCapacity]{};
+static bool SyscallInvalidatesStack[SyscallTableCapacity]{};
+static AsyncIoRole SyscallAsyncRoles[SyscallTableCapacity]{};
 
 struct ExtendedSyscall
 {
@@ -37,8 +37,8 @@ struct ExtendedSyscall
     uint32_t number;
     ExtendedSyscall* next;
 };
-std::array<std::atomic<ExtendedSyscall*>, ExtendedSyscallBuckets> ExtendedSyscalls{};
-uint32_t NextExtendedSyscallApi = SyscallApiStart + static_cast<uint32_t>(InstructionDefinitions.size());
+static std::array<std::atomic<ExtendedSyscall*>, ExtendedSyscallBuckets> ExtendedSyscalls{};
+static uint32_t NextExtendedSyscallApi = SyscallApiStart + static_cast<uint32_t>(InstructionDefinitions.size());
 void* DefinitionLock = nullptr;
 void* WrapSyncLock = nullptr;
 volatile LONGLONG AppliedWrapGeneration = 0;
@@ -46,7 +46,7 @@ int ThreadSlot = -1;
 // Register call sites hash to the last target known not to be its receiver's QueryInterface.
 void* QuerySiteTargets[size_t{1} << QuerySiteBits]{};
 int SyscallSlot = -1;
-uintptr_t NtdllStart = 0, NtdllEnd = 0, Win32uStart = 0, Win32uEnd = 0;
+static uintptr_t NtdllStart = 0, NtdllEnd = 0, Win32uStart = 0, Win32uEnd = 0;
 
 struct GuardDispatch
 {
@@ -54,7 +54,7 @@ struct GuardDispatch
     app_pc slot;
     GuardDispatch* next;
 };
-GuardDispatch* GuardDispatches = nullptr;
+static GuardDispatch* GuardDispatches = nullptr;
 
 void CopyDescription(wchar_t* output, size_t capacity, const wchar_t* text)
 {
@@ -71,7 +71,7 @@ uint32_t RawWin32uArguments(const char* name)
     return 0;
 }
 
-InstructionDefinition* DefinitionFor(int number)
+static InstructionDefinition* DefinitionFor(int number)
 {
     // Keep normal service lookups in the fixed table; uncommon full-width numbers use immutable sparse entries.
     auto service = static_cast<uint32_t>(number);
@@ -271,7 +271,7 @@ void PublishInstruction(InstructionFrame& call, bool leaving, bool allowDefer)
                 call.event.flags = (call.event.flags & ~FormattedArgumentMask) | FormattedArguments |
                     (uint32_t{formatted.argumentCount} << FormattedArgumentShift);
                 slot->event.flags = call.event.flags;
-                std::copy(std::begin(call.event.arguments), std::end(call.event.arguments), slot->event.arguments);
+                std::ranges::copy(call.event.arguments, slot->event.arguments);
             }
             auto recognized = formatted.recognized | CaptureRuntimeTraceMessage(call, slot, leaving);
             if (call.definition->runtime->rawTailStart)
@@ -339,7 +339,7 @@ void PublishInstruction(InstructionFrame& call, bool leaving, bool allowDefer)
     call.transport->Publish(slot);
 }
 
-void UnwindSyscalls(InstructionSyscalls& syscalls, uint32_t depth, bool measureDuration = true)
+static void UnwindSyscalls(InstructionSyscalls& syscalls, uint32_t depth, bool measureDuration = true)
 {
     auto context = measureDuration ? dr_get_current_drcontext() : nullptr;
     auto thread = context ? static_cast<InstructionThread*>(drmgr_get_tls_field(context, ThreadSlot)) : nullptr;
@@ -365,7 +365,7 @@ void UnwindSyscalls(InstructionSyscalls& syscalls, uint32_t depth, bool measureD
     syscalls.depth = depth;
 }
 
-bool PublishNativeBoundary(InstructionFrame& frame, bool leaving)
+static bool PublishNativeBoundary(InstructionFrame& frame, bool leaving)
 {
     if (!frame.nativeBoundary) return false;
     if ((frame.nativeRecord || InstructionTransport.Header()->entryApi == static_cast<LONG>(frame.nativeBoundary->id) ||
@@ -405,7 +405,7 @@ bool PublishNativeBoundary(InstructionFrame& frame, bool leaving)
     return skip;
 }
 
-bool PreSyscall(void* context, int number)
+static bool PreSyscall(void* context, int number)
 {
 #ifndef _WIN64
     number &= 0xFFFF;
@@ -646,7 +646,7 @@ bool PreSyscall(void* context, int number)
     return true;
 }
 
-void CompleteSyscall(void* context, InstructionFrame& frame, dr_mcontext_t* resumed = nullptr)
+static void CompleteSyscall(void* context, InstructionFrame& frame, dr_mcontext_t* resumed = nullptr)
 {
     if (!frame.active) return;
     auto thread = static_cast<InstructionThread*>(drmgr_get_tls_field(context, ThreadSlot));
@@ -693,7 +693,7 @@ void CompleteSyscall(void* context, InstructionFrame& frame, dr_mcontext_t* resu
     if (frame.counted) InterlockedDecrement64(&InstructionTransport.Header()->activeCalls);
 }
 
-void PostSyscall(void* context, int number)
+static void PostSyscall(void* context, int number)
 {
 #ifndef _WIN64
     number &= 0xFFFF;
@@ -710,7 +710,7 @@ void PostSyscall(void* context, int number)
     CompleteSyscall(context, frame);
 }
 
-void SyscallInterrupted(void* context, const dr_kernel_xfer_info_t* transfer)
+static void SyscallInterrupted(void* context, const dr_kernel_xfer_info_t* transfer)
 {
     if (transfer->type != DR_XFER_APC_DISPATCHER || !transfer->source_mcontext) return;
     if (auto thread = static_cast<InstructionThread*>(drmgr_get_tls_field(context, ThreadSlot)))
@@ -728,7 +728,7 @@ void SyscallInterrupted(void* context, const dr_kernel_xfer_info_t* transfer)
     }
 }
 
-void SyscallResumed(uintptr_t site)
+static void SyscallResumed(uintptr_t site)
 {
     auto context = dr_get_current_drcontext();
     auto syscalls = static_cast<InstructionSyscalls*>(drmgr_get_cls_field(context, SyscallSlot));
@@ -749,7 +749,7 @@ void SyscallResumed(uintptr_t site)
     }
 }
 
-uint32_t SpilledComSlot(instr_t* call, opnd_t target)
+static opnd_t CopiedCallSource(instr_t* call, opnd_t target)
 {
     // Follow only local pointer copies; shared implementations require the actual loaded vtable slot.
     uint32_t remaining = SpilledComScanLimit;
@@ -765,46 +765,29 @@ uint32_t SpilledComSlot(instr_t* call, opnd_t target)
             !opnd_same(instr_get_dst(previous, 0), target)) break;
         target = instr_get_src(previous, 0);
         if (opnd_size_in_bytes(opnd_get_size(target)) != sizeof(void*)) break;
+
+        // Static import slots in image data cannot hold a receiver-dependent COM vtable method pointer.
+        if (InstructionStaticAddress(target)) return target;
         if (opnd_is_reg(target)) continue;
         if (!opnd_is_base_disp(target) || opnd_get_index(target) != DR_REG_NULL) break;
         const auto base = opnd_get_base(target);
         if (base == DR_REG_XSP || base == DR_REG_XBP) continue;
-        const auto offset = opnd_get_disp(target);
-        if (base != DR_REG_NULL && offset >= static_cast<int>(UnknownSlotCount * sizeof(void*)) &&
-            offset % sizeof(void*) == 0 && offset / sizeof(void*) < MaxComVtableSlots)
-            return static_cast<uint32_t>(offset / sizeof(void*));
-        break;
+        return target;
     }
-    return UINT32_MAX;
+    return opnd_create_null();
 }
 
-bool StaticIndirectTarget(instr_t* call, opnd_t target)
+static uint32_t ComSlot(opnd_t target)
 {
-    // Static import slots in image data cannot hold a receiver-dependent COM vtable method pointer.
-    uint32_t remaining = SpilledComScanLimit;
-    for (auto previous = instr_get_prev_app(call); previous && remaining--; previous = instr_get_prev_app(previous))
-    {
-        if (instr_is_cti(previous)) break;
-        if (opnd_is_base_disp(target) &&
-            instr_writes_to_reg(previous, opnd_get_base(target), DR_QUERY_DEFAULT)) break;
-        const bool writes = opnd_is_reg(target) ?
-            instr_writes_to_reg(previous, opnd_get_reg(target), DR_QUERY_DEFAULT) : instr_writes_memory(previous);
-        if (!writes) continue;
-        if (!instr_is_mov(previous) || instr_num_dsts(previous) != 1 || instr_num_srcs(previous) != 1 ||
-            !opnd_same(instr_get_dst(previous, 0), target)) break;
-        target = instr_get_src(previous, 0);
-        if (opnd_size_in_bytes(opnd_get_size(target)) != sizeof(void*)) break;
-        if (InstructionStaticAddress(target)) return true;
-        if (opnd_is_reg(target)) continue;
-        if (!opnd_is_base_disp(target) || opnd_get_index(target) != DR_REG_NULL) break;
-        const auto base = opnd_get_base(target);
-        if (base == DR_REG_XSP || base == DR_REG_XBP) continue;
-        break;
-    }
-    return false;
+    if (!opnd_is_base_disp(target) || opnd_get_index(target) != DR_REG_NULL ||
+        opnd_get_base(target) == DR_REG_NULL) return UINT32_MAX;
+    const auto offset = opnd_get_disp(target);
+    if (offset < static_cast<int>(UnknownSlotCount * sizeof(void*)) || offset % sizeof(void*) != 0 ||
+        offset / sizeof(void*) >= MaxComVtableSlots) return UINT32_MAX;
+    return static_cast<uint32_t>(offset / sizeof(void*));
 }
 
-dr_emit_flags_t InstrumentInstruction(void* context, void* tag, instrlist_t* instructions,
+static dr_emit_flags_t InstrumentInstruction(void* context, void* tag, instrlist_t* instructions,
     instr_t* instruction, bool, bool, void*)
 {
     if (!instr_is_app(instruction)) return DR_EMIT_DEFAULT;
@@ -836,22 +819,33 @@ dr_emit_flags_t InstrumentInstruction(void* context, void* tag, instrlist_t* ins
         const bool stackTarget = opnd_is_base_disp(target) && opnd_get_index(target) == DR_REG_NULL &&
             (opnd_get_base(target) == DR_REG_XSP || opnd_get_base(target) == DR_REG_XBP);
         const bool copied = opnd_is_reg(target) || stackTarget;
-        const bool staticTarget = copied && StaticIndirectTarget(instruction, target);
+        const auto source = copied ? CopiedCallSource(instruction, target) : target;
+        const bool staticTarget = copied && InstructionStaticAddress(source);
+        const auto slot = ComSlot(source);
 
-        // Observe derived dispatch only when its receiver belongs to an established COM table.
-        if (!staticTarget && (copied || (opnd_is_base_disp(target) &&
-            opnd_get_base(target) != DR_REG_NULL && opnd_get_index(target) == DR_REG_NULL &&
-            opnd_get_disp(target) >= static_cast<int>(UnknownSlotCount * sizeof(void*)) &&
-            opnd_get_disp(target) % sizeof(void*) == 0 &&
-            opnd_get_disp(target) / sizeof(void*) < MaxComVtableSlots)))
+        // Both COM probes preserve application flags even when observation is disabled.
+        auto beginProbe = [&](instr_t* skip)
         {
-            auto skip = INSTR_CREATE_label(context), done = INSTR_CREATE_label(context);
             dr_save_arith_flags(context, instructions, instruction, SPILL_SLOT_2);
             instrlist_meta_preinsert(instructions, instruction, INSTR_CREATE_test(context,
                 OPND_CREATE_ABSMEM(const_cast<LONGLONG*>(&InstructionTransport.Header()->enabledFilters), OPSZ_4),
                 OPND_CREATE_INT32(static_cast<int>(ComApis))));
             instrlist_meta_preinsert(instructions, instruction,
                 INSTR_CREATE_jcc(context, OP_jz, opnd_create_instr(skip)));
+        };
+        auto endProbe = [&](instr_t* skip, instr_t* done)
+        {
+            instrlist_meta_preinsert(instructions, instruction, INSTR_CREATE_jmp(context, opnd_create_instr(done)));
+            instrlist_meta_preinsert(instructions, instruction, skip);
+            dr_restore_arith_flags(context, instructions, instruction, SPILL_SLOT_2);
+            instrlist_meta_preinsert(instructions, instruction, done);
+        };
+
+        // Observe derived dispatch only when its receiver belongs to an established COM table.
+        if (!staticTarget && (copied || slot != UINT32_MAX))
+        {
+            auto skip = INSTR_CREATE_label(context), done = INSTR_CREATE_label(context);
+            beginProbe(skip);
             if (copied)
             {
                 instrlist_meta_preinsert(instructions, instruction, INSTR_CREATE_cmp(context,
@@ -866,18 +860,13 @@ dr_emit_flags_t InstrumentInstruction(void* context, void* tag, instrlist_t* ins
                 INSTR_CREATE_jcc(context, OP_jb, opnd_create_instr(skip)));
             dr_restore_arith_flags(context, instructions, instruction, SPILL_SLOT_2);
             auto base = copied ? OPND_CREATE_INTPTR(0) : opnd_create_reg(opnd_get_base(target));
-            auto slot = copied ? SpilledComSlot(instruction, target) :
-                static_cast<uint32_t>(opnd_get_disp(target) / sizeof(void*));
             auto site = instr_get_app_pc(instruction);
             auto caller = instr_is_call_indirect(instruction) && site ?
                 site + instr_length(context, instruction) : nullptr;
             dr_insert_clean_call_ex(context, instructions, instruction,
                 reinterpret_cast<void*>(&DiscoverComCall), DR_CLEANCALL_MULTIPATH,
                 5, target, arguments[0], base, OPND_CREATE_INT32(static_cast<int32_t>(slot)), OPND_CREATE_INTPTR(caller));
-            instrlist_meta_preinsert(instructions, instruction, INSTR_CREATE_jmp(context, opnd_create_instr(done)));
-            instrlist_meta_preinsert(instructions, instruction, skip);
-            dr_restore_arith_flags(context, instructions, instruction, SPILL_SLOT_2);
-            instrlist_meta_preinsert(instructions, instruction, done);
+            endProbe(skip, done);
         }
 
         // Inspect register, spilled and first-slot calls; static import slots need no runtime probe.
@@ -889,12 +878,7 @@ dr_emit_flags_t InstrumentInstruction(void* context, void* tag, instrlist_t* ins
             const auto callSite = reinterpret_cast<uint64_t>(instr_get_app_pc(instruction));
             void** siteTarget = opnd_is_reg(target) && callSite ?
                 &QuerySiteTargets[(callSite * 0x9E3779B97F4A7C15ull) >> (64 - QuerySiteBits)] : nullptr;
-            dr_save_arith_flags(context, instructions, instruction, SPILL_SLOT_2);
-            instrlist_meta_preinsert(instructions, instruction, INSTR_CREATE_test(context,
-                OPND_CREATE_ABSMEM(const_cast<LONGLONG*>(&InstructionTransport.Header()->enabledFilters), OPSZ_4),
-                OPND_CREATE_INT32(static_cast<int>(ComApis))));
-            instrlist_meta_preinsert(instructions, instruction,
-                INSTR_CREATE_jcc(context, OP_jz, opnd_create_instr(skip)));
+            beginProbe(skip);
             for (auto argument : arguments)
             {
                 instrlist_meta_preinsert(instructions, instruction,
@@ -921,10 +905,7 @@ dr_emit_flags_t InstrumentInstruction(void* context, void* tag, instrlist_t* ins
             dr_insert_clean_call_ex(context, instructions, instruction,
                 reinterpret_cast<void*>(&DiscoverQueryInterface), DR_CLEANCALL_MULTIPATH,
                 5, target, arguments[0], arguments[1], arguments[2], OPND_CREATE_INTPTR(siteTarget));
-            instrlist_meta_preinsert(instructions, instruction, INSTR_CREATE_jmp(context, opnd_create_instr(done)));
-            instrlist_meta_preinsert(instructions, instruction, skip);
-            dr_restore_arith_flags(context, instructions, instruction, SPILL_SLOT_2);
-            instrlist_meta_preinsert(instructions, instruction, done);
+            endProbe(skip, done);
         }
     }
     auto site = instr_get_app_pc(instruction);
@@ -941,7 +922,7 @@ dr_emit_flags_t InstrumentInstruction(void* context, void* tag, instrlist_t* ins
     return DR_EMIT_DEFAULT;
 }
 
-void SyscallContextStarted(void* context, bool newDepth)
+static void SyscallContextStarted(void* context, bool newDepth)
 {
     if (!newDepth) return;
 
@@ -952,7 +933,7 @@ void SyscallContextStarted(void* context, bool newDepth)
     drmgr_set_cls_field(context, SyscallSlot, syscalls);
 }
 
-void SyscallContextEnded(void* context, bool threadExit)
+static void SyscallContextEnded(void* context, bool threadExit)
 {
     auto syscalls = static_cast<InstructionSyscalls*>(drmgr_get_cls_field(context, SyscallSlot));
     if (!syscalls) return;
@@ -963,13 +944,13 @@ void SyscallContextEnded(void* context, bool threadExit)
     if (threadExit) dr_thread_free(context, syscalls, sizeof(*syscalls));
 }
 
-void ThreadStarted(void* context)
+static void ThreadStarted(void* context)
 {
     auto thread = static_cast<InstructionThread*>(dr_thread_alloc(context, sizeof(InstructionThread)));
     memset(thread, 0, sizeof(*thread));
     drmgr_set_tls_field(context, ThreadSlot, thread);
 }
-void ThreadEnded(void* context)
+static void ThreadEnded(void* context)
 {
     auto thread = static_cast<InstructionThread*>(drmgr_get_tls_field(context, ThreadSlot));
     if (!thread) return;
@@ -981,7 +962,7 @@ void ThreadEnded(void* context)
     EndExportThread(context, *thread);
     dr_thread_free(context, thread, sizeof(*thread));
 }
-void ModuleLoaded(void*, const module_data_t* module, bool)
+static void ModuleLoaded(void*, const module_data_t* module, bool)
 {
     // Remember each image's guard dispatch slot once, outside the application's execution path.
     IMAGE_DOS_HEADER dos{};
@@ -1032,7 +1013,7 @@ void ModuleLoaded(void*, const module_data_t* module, bool)
         Win32uEnd = reinterpret_cast<uintptr_t>(module->end);
     }
 }
-void ModuleUnloaded(void*, const module_data_t* module)
+static void ModuleUnloaded(void*, const module_data_t* module)
 {
     ForgetComTables(module);
     ForgetInstructionImports(module);
@@ -1052,7 +1033,7 @@ void ModuleUnloaded(void*, const module_data_t* module)
     dr_mutex_unlock(DefinitionLock);
 }
 
-void InstructionExit()
+static void InstructionExit()
 {
     ResetMruCapture(0);
     InterlockedExchange(&ObservedComActive, 0);
@@ -1215,12 +1196,12 @@ DR_EXPORT void dr_client_main(client_id_t, int argc, const char* argv[])
     drmgr_register_module_load_event(&ModuleLoaded);
     drmgr_register_module_unload_event(&ModuleUnloaded);
     drmgr_register_module_unload_event([](void*, const module_data_t* module) { RemoveExports(module); });
-    dr_register_filter_syscall_event([](void*, int) { return true; });
+    drmgr_register_filter_syscall_event([](void*, int) { return true; });
     drmgr_register_pre_syscall_event(&PreSyscall);
     drmgr_register_post_syscall_event(&PostSyscall);
 
     // Publish readiness after the runtime installs native hooks and takes over application threads.
-    if (!dr_register_post_attach_event([]()
+    if (!drmgr_register_post_attach_event([]()
     {
         InterlockedExchange(&InstructionTransport.Header()->instructionState,
             static_cast<LONG>(InstructionState::Active));
@@ -1230,7 +1211,7 @@ DR_EXPORT void dr_client_main(client_id_t, int argc, const char* argv[])
         header->instructionState = static_cast<LONG>(InstructionState::Failed);
         return;
     }
-    dr_register_exit_event(&InstructionExit);
+    drmgr_register_exit_event(&InstructionExit);
     for (int pass = 0; pass < 2; ++pass)
     {
         auto modules = dr_module_iterator_start();

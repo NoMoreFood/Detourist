@@ -6,14 +6,14 @@ if(DETOURIST_BUILD_INSTRUCTION_ENGINE)
     if(CMAKE_SIZEOF_VOID_P EQUAL 4)
         set(detourist_dr_architecture X86_32)
     endif()
-    set(detourist_dr_version "11.3.0")
-    set(detourist_dr_local "${CMAKE_SOURCE_DIR}/.dependencies/dynamorio/DynamoRIO-Windows-${detourist_dr_version}-1")
+    set(detourist_dr_version "11.92.20791")
+    set(detourist_dr_local "${CMAKE_SOURCE_DIR}/.dependencies/dynamorio/DynamoRIO-Windows-${detourist_dr_version}")
     if(EXISTS "${detourist_dr_local}/cmake/DynamoRIOConfig.cmake")
         set(detourist_dr_root "${detourist_dr_local}")
     else()
         FetchContent_Declare(dynamorio
-            URL https://github.com/DynamoRIO/dynamorio/releases/download/release_${detourist_dr_version}-1/DynamoRIO-Windows-${detourist_dr_version}.zip
-            URL_HASH SHA256=5516b8b4c929885dc4172e088ed11ea5db967f80ed739a3e7925fe2cdd798c6d
+            URL https://github.com/DynamoRIO/dynamorio/releases/download/cronbuild-${detourist_dr_version}/DynamoRIO-Windows-${detourist_dr_version}.zip
+            URL_HASH SHA256=5d76fae2b2e5d64de5ef72a9ec36387277d5c798f1b307f08f283e2787d5b464
             DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
         FetchContent_MakeAvailable(dynamorio)
         set(detourist_dr_root "${dynamorio_SOURCE_DIR}")
@@ -32,9 +32,9 @@ if(DETOURIST_BUILD_INSTRUCTION_ENGINE)
     file(SHA256 "${detourist_dr_patch}" detourist_dr_patch_id)
     string(SUBSTRING "${detourist_dr_patch_id}" 0 12 detourist_dr_patch_id)
     FetchContent_Declare(dynamorio_source
-        SOURCE_DIR "${FETCHCONTENT_BASE_DIR}/dr-${detourist_dr_patch_id}"
-        URL https://codeload.github.com/DynamoRIO/dynamorio/zip/6847bb210bea0ca11d1bf47704383d6a075da490
-        URL_HASH SHA256=68b644e897c9721e88595b594080cb59cd18f6ab996c62bbac3fb06b67c8a98d
+        SOURCE_DIR "${FETCHCONTENT_BASE_DIR}/dr-${detourist_dr_version}-${detourist_dr_patch_id}"
+        URL https://codeload.github.com/DynamoRIO/dynamorio/zip/2efad180f38919070926f9b69e156a5a1b0e39b2
+        URL_HASH SHA256=92b2a25b7d7768d3f4f499ac2518d282938f2a4ff5011fc00d5b40c2eafadbfb
         DOWNLOAD_EXTRACT_TIMESTAMP TRUE SOURCE_SUBDIR detourist-runtime)
     FetchContent_MakeAvailable(dynamorio_source)
     # A reverse check also recognizes prepatched source overrides and preserves incremental build timestamps.
@@ -53,6 +53,7 @@ if(DETOURIST_BUILD_INSTRUCTION_ENGINE)
         SOURCE_DIR "${dynamorio_source_SOURCE_DIR}" BINARY_DIR "${detourist_dr_build}"
         DOWNLOAD_COMMAND "" UPDATE_COMMAND "" BUILD_ALWAYS TRUE
         CMAKE_ARGS --fresh -DCMAKE_POLICY_VERSION_MINIMUM=3.10
+            -DVERSION_NUMBER=${detourist_dr_version}
             -DDEBUG=OFF -DBUILD_CLIENTS=OFF -DBUILD_EXT=ON -DBUILD_TOOLS=OFF
             -DBUILD_DOCS=OFF -DBUILD_SAMPLES=OFF -DBUILD_TESTS=OFF -DDISABLE_WARNINGS=ON
             -DCMAKE_SYSTEM_VERSION=${CMAKE_SYSTEM_VERSION}

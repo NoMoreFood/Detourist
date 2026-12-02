@@ -18,7 +18,7 @@ struct RegisteredCallback
     RuntimeExport plan;
     char module[CallbackPathCapacity], name[CallbackExportCapacity];
 };
-std::atomic<RegisteredCallback*> RegisteredCallbacks{};
+static std::atomic<RegisteredCallback*> RegisteredCallbacks{};
 
 const RuntimeExport* RegisteredCallbackFor(const char* module, const char* name)
 {
@@ -30,7 +30,7 @@ const RuntimeExport* RegisteredCallbackFor(const char* module, const char* name)
 }
 
 template<class Character, size_t Count>
-bool ReadCallbackName(uint64_t address, Character (&output)[Count])
+static bool ReadCallbackName(uint64_t address, Character (&output)[Count])
 {
     if (!address) return false;
     for (size_t index = 0; index < Count; ++index)

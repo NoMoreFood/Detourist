@@ -31,26 +31,18 @@ template<class Reader> bool ReadImageIdentity(uint64_t base, uint64_t size, Modu
     if (!get(optional, &magic, sizeof(magic))) return false;
 
     // Read PE32 and PE32+ headers independently of the controller's own architecture.
-    if (magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+    auto readOptional = [&](auto image)
     {
-        IMAGE_OPTIONAL_HEADER64 image{};
         if (header.file.SizeOfOptionalHeader < sizeof(image) || !get(optional, &image, sizeof(image))) return false;
         value.imageSize = image.SizeOfImage;
         value.checksum = image.CheckSum;
         if (image.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DEBUG)
             debug = image.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
-    }
-    else if (magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC)
-    {
-        IMAGE_OPTIONAL_HEADER32 image{};
-        if (header.file.SizeOfOptionalHeader < sizeof(image) || !get(optional, &image, sizeof(image))) return false;
-        value.imageSize = image.SizeOfImage;
-        value.checksum = image.CheckSum;
-        if (image.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_DEBUG)
-            debug = image.DataDirectory[IMAGE_DIRECTORY_ENTRY_DEBUG];
-    }
-    else return false;
-    if (!value.imageSize || size && value.imageSize != size) return false;
+        return true;
+    };
+    const bool valid = magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC ? readOptional(IMAGE_OPTIONAL_HEADER64{}) :
+        magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC && readOptional(IMAGE_OPTIONAL_HEADER32{});
+    if (!valid || !value.imageSize || (size && value.imageSize != size)) return false;
     extent = value.imageSize;
     value.timestamp = header.file.TimeDateStamp;
     value.machine = header.file.Machine;

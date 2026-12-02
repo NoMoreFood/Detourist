@@ -216,26 +216,32 @@ const RuntimeExport* RuntimeInterfaceMethod(const RuntimeInterface& contract, ui
 const GUID* RuntimeInterfaceIdentity(uint16_t index);
 const CatalogInterface* CatalogInterfaceByName(const char* name);
 const CatalogInterface* CatalogInterfaceByRtti(const char* decorated);
-bool RuntimeImplicitArrayCount(const InstructionFrame& call, uint32_t index, uint64_t& count);
+[[nodiscard]] bool RuntimeImplicitArrayCount(const InstructionFrame& call, uint32_t index, uint64_t& count);
 struct FormatCaptureResult
 {
     uint32_t recognized = 0;
     uint8_t formatParameter = 0, listParameter = 0, argumentCount = 0;
     bool complete = false;
+
+    static constexpr uint32_t ArgumentMask(uint32_t first, uint32_t end)
+    {
+        auto prefix = [](uint32_t count) { return count < 32 ? (uint32_t{1} << count) - 1 : UINT32_MAX; };
+        return prefix(end) & ~prefix(first);
+    }
 };
 static_assert(sizeof(FormatCaptureResult) == 8);
 void CaptureRuntimeParameters(InstructionFrame& call, Slot* slot, bool leaving, bool omitLast = false);
 void CaptureRuntimeAviSave(InstructionFrame& call, Slot* slot, bool leaving);
 void ReadRuntimeAuthzArguments(InstructionFrame& call);
 void CaptureRuntimeAuthzAudit(InstructionFrame& call, Slot* slot, bool leaving);
-bool IsFormatCrt(const char* module);
+[[nodiscard]] bool IsFormatCrt(const char* module);
 FormatCaptureResult CaptureRuntimeFormat(InstructionFrame& call, Slot* slot, bool leaving);
 FormatCaptureResult CaptureRuntimeScan(InstructionFrame& call, Slot* slot, bool leaving);
 FormatCaptureResult CaptureRuntimeMessage(InstructionFrame& call, Slot* slot, bool leaving);
 FormatCaptureResult CaptureRuntimePrompt(InstructionFrame& call, Slot* slot, bool leaving);
 FormatCaptureResult CaptureRuntimeWdsLog(InstructionFrame& call, Slot* slot, bool leaving);
-bool CurrentFormatLocale(InstructionFrame& call, bool ucrt, void*& information, bool completed);
-bool FormatCharacterWidths(InstructionFrame& call, uint64_t localeAddress, bool ucrt,
+[[nodiscard]] bool CurrentFormatLocale(InstructionFrame& call, bool ucrt, void*& information, bool completed);
+[[nodiscard]] bool FormatCharacterWidths(InstructionFrame& call, uint64_t localeAddress, bool ucrt,
     uint8_t (&widths)[256], bool& utf8, bool completed = false);
 uint32_t CaptureRuntimeBer(InstructionFrame& call, Slot* slot, bool leaving);
 uint32_t CaptureRuntimeTraceMessage(InstructionFrame& call, Slot* slot, bool leaving);
@@ -250,22 +256,22 @@ void CaptureInstructionCom(InstructionFrame& call, Slot* slot, bool leaving);
 void DiscoverInstructionCom(InstructionFrame& call);
 void DiscoverComCall(void* target, uintptr_t instance, uintptr_t base, uint32_t slot, uintptr_t caller);
 void ForgetComTables(const module_data_t* module);
-bool ValidateComGeneration(void* table, uint64_t generation);
+[[nodiscard]] bool ValidateComGeneration(void* table, uint64_t generation);
 void DiscoverQueryInterface(void* target, uintptr_t instance, uintptr_t identity, uintptr_t output,
     void** siteTarget);
-bool ConfirmQueryInterface(InstructionFrame& call);
+[[nodiscard]] bool ConfirmQueryInterface(InstructionFrame& call);
 void DiscoverInstructionInputs(InstructionFrame& call);
 void DiscoverImageInterfaces(const module_data_t* module, uint64_t sections, uint16_t count);
 void DiscoverRuntimeInterfaces(InstructionFrame& call, bool leaving);
 void ObserveInterfaceMethod(void* address, void* table, const GUID& iid, uint32_t slot, Api typed,
     const RuntimeInterface* contract, bool provisional = false, const char* typeName = nullptr,
     void* rttiLocator = nullptr, bool queryProbe = false, uint64_t generation = 0);
-bool ResolveImageInterface(void* table, uint64_t instance, void* locator);
-InstructionDefinition* ResolveInterfaceDefinition(InstructionDefinition* definition, uint64_t instance,
+[[nodiscard]] bool ResolveImageInterface(void* table, uint64_t instance, void* locator);
+[[nodiscard]] InstructionDefinition* ResolveInterfaceDefinition(InstructionDefinition* definition, uint64_t instance,
     uint32_t slot = UINT32_MAX);
-bool ExportFailure(const InstructionDefinition& definition, uint64_t result);
-bool InstructionFailure(Api api, uint64_t result);
-bool IsBlockingExportName(const char* name, Api typed);
+[[nodiscard]] bool ExportFailure(const InstructionDefinition& definition, uint64_t result);
+[[nodiscard]] bool InstructionFailure(Api api, uint64_t result);
+[[nodiscard]] bool IsBlockingExportName(const char* name, Api typed);
 void FlushThreadPendingSlots(void* context, InstructionThread& thread);
 void SyncExportWraps(bool wait);
 void PublishInstruction(InstructionFrame& call, bool leaving, bool allowDefer = true);
@@ -273,27 +279,27 @@ void PublishDefinition(InstructionDefinition& definition);
 void CopyDescription(wchar_t* output, size_t capacity, const wchar_t* text);
 Api FindExportType(const char* module, const char* name);
 uint32_t RawWin32uArguments(const char* name);
-InstructionDefinition* ExportDefinitionAt(void* address);
+[[nodiscard]] InstructionDefinition* ExportDefinitionAt(void* address);
 void InitializeExports();
 void DiscoverExports(const module_data_t* module, bool forwardersOnly = false);
 void RemoveExports(const module_data_t* module);
 void FreeExports();
 void EndExportThread(void* context, InstructionThread& thread);
-bool PrepareInstructionChild(InstructionFrame& call);
+[[nodiscard]] bool PrepareInstructionChild(InstructionFrame& call);
 void CompleteInstructionChild(InstructionFrame& call, bool success);
 bool InstructionBreakpoint(InstructionFrame& call, bool leaving);
 void SetApplicationError(void* context, uint32_t error);
 uint32_t ApplicationError(void* context);
-bool InstructionObserver(void* context, InstructionThread* thread, uint64_t caller,
+[[nodiscard]] bool InstructionObserver(void* context, InstructionThread* thread, uint64_t caller,
     ObserverContext* observer = nullptr);
 void SetInstructionObserver(void* context, InstructionThread& thread, const ObserverContext& observer);
 bool ReadInstructionString(const char* source, char* output, size_t capacity);
-InstructionDefinition* ResolveInstructionImport(InstructionDefinition* definition, uint64_t caller);
+[[nodiscard]] InstructionDefinition* ResolveInstructionImport(InstructionDefinition* definition, uint64_t caller);
 void ForgetInstructionImports(const module_data_t* module);
 void FreeInstructionImports();
 void ExportEntered(void* wrapped, void** state);
 void ExportLeft(void* wrapped, void* state);
-bool NativeOwnsCall(const InstructionDefinition& definition, const ObserverContext& observer);
+[[nodiscard]] bool NativeOwnsCall(const InstructionDefinition& definition, const ObserverContext& observer);
 void ObserveRpcSerializationCall(Api api, const uint64_t* arguments, uint64_t result, bool leaving);
 void DiscoverReturnedExtensions(InstructionFrame& frame);
 void ObserverModule(const module_data_t* module);

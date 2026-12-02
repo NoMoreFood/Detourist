@@ -3,13 +3,13 @@
 
 namespace Detourist
 {
-RuntimeExport** PlanCache = nullptr;
-RuntimeInterface** InterfaceCache = nullptr;
-uint32_t* InterfaceNameSlots = nullptr;
-uint32_t* InterfaceRttiSlots = nullptr;
-uint32_t InterfaceSlotCapacity = 0;
+static RuntimeExport** PlanCache = nullptr;
+static RuntimeInterface** InterfaceCache = nullptr;
+static uint32_t* InterfaceNameSlots = nullptr;
+static uint32_t* InterfaceRttiSlots = nullptr;
+static uint32_t InterfaceSlotCapacity = 0;
 
-uint32_t HashCatalogText(const char* text)
+static uint32_t HashCatalogText(const char* text)
 {
     uint32_t hash = Fnv1aOffsetBasis32;
     while (*text) hash = (hash ^ static_cast<uint8_t>(*text++)) * Fnv1aPrime32;
@@ -67,7 +67,7 @@ void InitializeCaptureCatalog()
     }
 }
 
-const RuntimeExport* CapturePlan(uint32_t index)
+static const RuntimeExport* CapturePlan(uint32_t index)
 {
     auto& catalog = InstructionTransport.catalog;
     if (index >= catalog.Header()->planCount) return nullptr;

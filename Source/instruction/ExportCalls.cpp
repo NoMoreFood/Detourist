@@ -34,7 +34,7 @@ bool ExportFailure(const InstructionDefinition& definition, uint64_t result)
     return InstructionFailure(definition.typed, result);
 }
 
-InstructionFrame* TakeExportFrame(void* context, InstructionThread& thread)
+static InstructionFrame* TakeExportFrame(void* context, InstructionThread& thread)
 {
     if (!thread.freeFrames && thread.allocatedFrames < MaxThreadFrames)
     {
@@ -63,7 +63,7 @@ InstructionFrame* TakeExportFrame(void* context, InstructionThread& thread)
     return frame;
 }
 
-void ReleaseExportFrame(InstructionThread& thread, InstructionFrame& frame)
+static void ReleaseExportFrame(InstructionThread& thread, InstructionFrame& frame)
 {
     if (frame.observerSet && thread.current == &frame)
         SetInstructionObserver(dr_get_current_drcontext(), thread, frame.previousObserver);

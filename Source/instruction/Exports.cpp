@@ -27,13 +27,13 @@ constexpr size_t MarshalThunkTargetOffset = 8;
 constexpr DWORD MaxExportDirectoryEntries = 1000000;
 constexpr GUID MsgServiceAdminIid{0x0002030f, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
 constexpr uint32_t MsgServiceAdminRegisterSlot = 10;
-uint16_t ApiNames[ExportBuckets]{}, NextApiName[static_cast<uint32_t>(Api::Count)]{};
+static uint16_t ApiNames[ExportBuckets]{}, NextApiName[static_cast<uint32_t>(Api::Count)]{};
 InstructionDefinition* Exports[ExportBuckets]{};
-InstructionDefinition* AllExports = nullptr;
-std::array<app_pc, DiscoveredExportImagesCapacity> DiscoveredExportImages{};
+static InstructionDefinition* AllExports = nullptr;
+static std::array<app_pc, DiscoveredExportImagesCapacity> DiscoveredExportImages{};
 uint32_t NextExportId = ExportApiStart;
-uint32_t NextInterfaceId = InterfaceApiStart;
-uintptr_t ObserverRanges[4]{};
+static uint32_t NextInterfaceId = InterfaceApiStart;
+static uintptr_t ObserverRanges[4]{};
 BOOL (WINAPI* ObserverQuery)(ObserverContext*) = nullptr;
 void (WINAPI* ObserverUpdate)(const ObserverContext*) = nullptr;
 BOOL (WINAPI* ObserverBind)(ObserverThreadPointers*) = nullptr;
@@ -44,20 +44,20 @@ uint32_t (WINAPI* NativeRpcSerialization)(uint64_t) = nullptr;
 void (WINAPI* NativeRpcSerializationObserver)(uint32_t, const uint64_t*, uint64_t, BOOL) = nullptr;
 uint64_t (WINAPI* NativeRpcMarshalerOriginal)(uint64_t) = nullptr;
 BOOL (WINAPI* NativeRpcMarshalerOwns)(uint32_t, uint64_t) = nullptr;
-InstructionDefinition* RpcMarshalDefinitions = nullptr;
-uint32_t RpcMarshalDefinitionCount = 0;
-volatile LONG64* NativeHookAddresses = nullptr;
-volatile LONG* NativeHookApis = nullptr;
-volatile LONG64* InternalCallerRanges = nullptr;
+static InstructionDefinition* RpcMarshalDefinitions = nullptr;
+static uint32_t RpcMarshalDefinitionCount = 0;
+static volatile LONG64* NativeHookAddresses = nullptr;
+static volatile LONG* NativeHookApis = nullptr;
+static volatile LONG64* InternalCallerRanges = nullptr;
 volatile LONG64* NativeStackImageEpoch = nullptr;
 constexpr const char* InternalCallerImages[]{"DetouristAgent.dll", "DetouristInstructions.dll",
     "dynamorio.dll", "drmgr.dll", "drwrap.dll", "drcontainers.dll", "DetouristProfiler.dll"};
 static_assert(std::size(InternalCallerImages) == InternalNativeImageCount);
-uint32_t AvailableReferences[static_cast<uint32_t>(Api::Count)]{};
-uint32_t InstalledReferences[static_cast<uint32_t>(Api::Count)]{};
+static uint32_t AvailableReferences[static_cast<uint32_t>(Api::Count)]{};
+static uint32_t InstalledReferences[static_cast<uint32_t>(Api::Count)]{};
 
 // Ignore parameter names when comparing capture plans for exports that share one implementation.
-bool EquivalentExportParameterTypes(const wchar_t* left, const wchar_t* right)
+static bool EquivalentExportParameterTypes(const wchar_t* left, const wchar_t* right)
 {
     if (!left || !right) return false;
     auto next = [](const wchar_t*& cursor, const wchar_t*& begin, const wchar_t*& end)
@@ -96,7 +96,7 @@ bool EquivalentExportParameterTypes(const wchar_t* left, const wchar_t* right)
     }
 }
 
-const char* ImageFileName(const module_data_t* module)
+static const char* ImageFileName(const module_data_t* module)
 {
     // The PE export-directory name can differ from the DLL file that the process loaded.
     const auto path = module->full_path;
@@ -107,7 +107,7 @@ const char* ImageFileName(const module_data_t* module)
     return *name ? name : dr_module_preferred_name(module);
 }
 
-uint32_t WINAPI LookupRpcSerialization(uint64_t handle)
+static uint32_t WINAPI LookupRpcSerialization(uint64_t handle)
 {
     if (!NativeRpcSerialization) return 0;
     auto context = dr_get_current_drcontext();
@@ -126,7 +126,7 @@ void ObserveRpcSerializationCall(Api api, const uint64_t* arguments, uint64_t re
     dr_switch_to_dr_state(context);
 }
 
-void WINAPI ObserveRpcMarshaler(uint64_t table, uint32_t index, uint32_t bytes);
+static void WINAPI ObserveRpcMarshaler(uint64_t table, uint32_t index, uint32_t bytes);
 
 void ObserverModule(const module_data_t* module)
 {
@@ -183,7 +183,7 @@ void ObserverModule(const module_data_t* module)
             }
 }
 
-bool NativeOwnsAddress(const InstructionDefinition& definition)
+static bool NativeOwnsAddress(const InstructionDefinition& definition)
 {
     if (!NativeHookAddresses) return false;
     auto address = definition.address;
@@ -419,7 +419,7 @@ uint64_t PrepareAsyncCallback(void* context, InstructionFrame& frame, uint32_t& 
     return result;
 }
 
-uint32_t NameHash(const char* name)
+static uint32_t NameHash(const char* name)
 {
     uint32_t hash = Fnv1aOffsetBasis32;
     while (*name) { hash = (hash ^ static_cast<uint8_t>(*name++)) * Fnv1aPrime32; }
@@ -466,7 +466,7 @@ bool IsBlockingExportName(const char* name, Api typed)
         strstr(name, "RemoveIoCompletion") != nullptr || strstr(name, "AlpcSendWait") != nullptr;
 }
 
-bool AlwaysWrapExport(const InstructionDefinition& definition)
+static bool AlwaysWrapExport(const InstructionDefinition& definition)
 {
     if (definition.interfaceTable || IsComApi(definition.typed) || definition.marshalSlot ||
         definition.marshalOperation || definition.entryOnly || definition.continuation ||
@@ -490,7 +490,7 @@ bool AlwaysWrapExport(const InstructionDefinition& definition)
         (definition.runtime->interfaceParameters || definition.runtime->resultInterfaceIndex);
 }
 
-bool ShouldWrapExport(const InstructionDefinition& definition, const SharedHeader& header)
+static bool ShouldWrapExport(const InstructionDefinition& definition, const SharedHeader& header)
 {
     if (definition.alwaysWrap || definition.sharedExport) return true;
     if (((header.entryBreaks | header.exitBreaks) & definition.mask) ||
@@ -501,7 +501,7 @@ bool ShouldWrapExport(const InstructionDefinition& definition, const SharedHeade
         !ApiExcluded(header, definition.nameHash);
 }
 
-void CountExportCoverage(InstructionDefinition& definition, bool adding);
+static void CountExportCoverage(InstructionDefinition& definition, bool adding);
 
 void SyncExportWraps(bool wait)
 {
@@ -562,7 +562,7 @@ void InitializeExports()
     }
 }
 
-void CountExportCoverage(InstructionDefinition& definition, bool adding)
+static void CountExportCoverage(InstructionDefinition& definition, bool adding)
 {
     if (definition.coverageCounted == adding) return;
     definition.coverageCounted = adding;
@@ -724,7 +724,7 @@ InstructionDefinition* ResolveInterfaceDefinition(InstructionDefinition* definit
     return nullptr;
 }
 
-void InstallInterfaceWrap(InstructionDefinition& definition)
+static void InstallInterfaceWrap(InstructionDefinition& definition)
 {
     // Competing discoveries can register the same wrapper before entering the target.
     auto wrapped = drwrap_wrap_ex(static_cast<app_pc>(definition.address), &ExportEntered, &ExportLeft,
@@ -891,7 +891,7 @@ void ObserveInterfaceMethod(void* address, void* table, const GUID& iid, uint32_
     dr_mutex_unlock(DefinitionLock);
 }
 
-void ObserveExtensionPointer(void* address, const char* name, uint32_t count, ExportSignature signature,
+static void ObserveExtensionPointer(void* address, const char* name, uint32_t count, ExportSignature signature,
     const char* contractModule = "mswsock.dll")
 {
     uint protection = 0;
@@ -966,7 +966,7 @@ void ObserveExtensionPointer(void* address, const char* name, uint32_t count, Ex
     dr_mutex_unlock(DefinitionLock);
 }
 
-bool ReplaceRpcMarshalSlot(void** slot, void* expected, void* replacement)
+static bool ReplaceRpcMarshalSlot(void** slot, void* expected, void* replacement)
 {
     MEMORY_BASIC_INFORMATION region{};
     if (!NT_SUCCESS(NtQueryVirtualMemory(NtCurrentProcess(), slot, MemoryBasicInformation,
@@ -986,7 +986,7 @@ bool ReplaceRpcMarshalSlot(void** slot, void* expected, void* replacement)
     return changed;
 }
 
-void RestoreRpcMarshaler(InstructionDefinition& definition)
+static void RestoreRpcMarshaler(InstructionDefinition& definition)
 {
     if (!definition.marshalSlot) return;
 
@@ -997,7 +997,7 @@ void RestoreRpcMarshaler(InstructionDefinition& definition)
     ReplaceRpcMarshalSlot(definition.marshalSlot, definition.address, definition.marshalOriginal);
 }
 
-void WINAPI ObserveRpcMarshaler(uint64_t routines, uint32_t index, uint32_t bytes)
+static void WINAPI ObserveRpcMarshaler(uint64_t routines, uint32_t index, uint32_t bytes)
 {
     if (!routines || routines % alignof(void*) || index > UINT16_MAX || !bytes ||
         routines > UINTPTR_MAX - (uint64_t{index} + 1) * sizeof(void*) * 4) return;
@@ -1109,7 +1109,7 @@ void WINAPI ObserveRpcMarshaler(uint64_t routines, uint32_t index, uint32_t byte
     }
 }
 
-void DiscoverWglExtension(const InstructionFrame& call)
+static void DiscoverWglExtension(const InstructionFrame& call)
 {
     if (call.event.flags & (Failed | Skipped | Unwound) || call.event.result <= 3 ||
         call.event.result == UINT64_MAX) return;
@@ -1129,7 +1129,7 @@ void DiscoverWglExtension(const InstructionFrame& call)
     }
 }
 
-void DiscoverWinsockExtensions(const InstructionFrame& call)
+static void DiscoverWinsockExtensions(const InstructionFrame& call)
 {
     const auto& arguments = call.event.arguments;
     auto code = static_cast<DWORD>(arguments[1]);

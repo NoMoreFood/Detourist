@@ -1,6 +1,6 @@
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -1947,7 +1947,7 @@
+@@ -2110,7 +2110,7 @@ if (vera++_FOUND)
      EXCLUSION "${PROJECT_SOURCE_DIR}/make/style_checks/exclude"
      ROOT "${PROJECT_SOURCE_DIR}/make/style_checks")
  else ()
@@ -11,15 +11,15 @@
  ###########################################################################
 --- a/core/arch/arch.h
 +++ b/core/arch/arch.h
-@@ -82,6 +82,7 @@
-  * FIXME: we could get rid of this hack if unprotected_context_t == priv_mcontext_t
+@@ -83,6 +83,7 @@ mixed_mode_enabled(void)
+  * XXX: we could get rid of this hack if unprotected_context_t == priv_mcontext_t
   */
  #define PROT_OFFS (sizeof(unprotected_context_t))
 +#define SINGLE_STEP_TARGET_OFFSET (PROT_OFFS + offsetof(dcontext_t, single_step_target))
  #define MC_OFFS (offsetof(unprotected_context_t, mcontext))
  
  #ifdef X86
-@@ -231,6 +232,10 @@
+@@ -233,6 +234,10 @@ mixed_mode_enabled(void)
  #    define PRIV_RPC_OFFSET ((PROT_OFFS) + offsetof(dcontext_t, priv_nt_rpc))
  #    define APP_NLS_CACHE_OFFSET ((PROT_OFFS) + offsetof(dcontext_t, app_nls_cache))
  #    define PRIV_NLS_CACHE_OFFSET ((PROT_OFFS) + offsetof(dcontext_t, priv_nls_cache))
@@ -32,7 +32,7 @@
  #    define APP_STACK_LIMIT_OFFSET ((PROT_OFFS) + offsetof(dcontext_t, app_stack_limit))
 --- a/core/arch/emit_utils_shared.c
 +++ b/core/arch/emit_utils_shared.c
-@@ -1773,6 +1773,30 @@
+@@ -1775,6 +1775,30 @@ preinsert_swap_peb(dcontext_t *dcontext, instrlist_t *ilist, instr_t *next, bool
                                 opnd_create_far_base_disp(SEG_TLS, REG_NULL, REG_NULL, 0,
                                                           NLS_CACHE_TIB_OFFSET, OPSZ_PTR),
                                 opnd_create_reg(reg_scratch)));
@@ -65,16 +65,16 @@
          /* We also have to swap TEB->ThreadLocalStoragePointer.  Unlike the other
 --- a/core/arch/interp.c
 +++ b/core/arch/interp.c
-@@ -131,6 +131,8 @@
+@@ -131,6 +131,8 @@ DECLARE_NEVERPROT_VAR(uint debug_bb_count, 0);
  void
- interp_init()
+ interp_init(void)
  {
 +    ASSIGN_INIT_LOCK_FREE(bb_building_lock, bb_building_lock);
 +    bb_lock_start = false;
      if (INTERNAL_OPTION(bbdump_tags)) {
          bbdump_file = open_log_file("bbs", NULL, 0);
          ASSERT(bbdump_file != INVALID_FILE);
-@@ -4227,8 +4229,10 @@
+@@ -4242,8 +4244,10 @@ build_bb_ilist(dcontext_t *dcontext, build_bb_t *bb)
          }
  #endif
      } else if (my_dcontext != NULL && my_dcontext->single_step_addr == bb->instr_start) {
@@ -85,10 +85,10 @@
 +            instr_branch_set_special_exit(bb->instr, true);
      }
  
-     if (TEST(FRAG_COARSE_GRAIN, bb->flags) &&
+     if (TESTANY(FRAG_COARSE_GRAIN, bb->flags) &&
 --- a/core/arch/mangle_shared.c
 +++ b/core/arch/mangle_shared.c
-@@ -1822,6 +1822,9 @@
+@@ -1903,6 +1903,9 @@ d_r_mangle(dcontext_t *dcontext, instrlist_t *ilist, uint *flags DR_PARAM_INOUT,
             bool mangle_calls, bool record_translation)
  {
      instr_t *instr, *next_instr;
@@ -98,13 +98,10 @@
  #ifdef WINDOWS
      bool ignorable_sysenter = DYNAMO_OPTION(ignore_syscalls) &&
          DYNAMO_OPTION(ignore_syscalls_follow_sysenter) &&
-@@ -1937,6 +1940,22 @@
-             next_instr = mangle_icache_op(dcontext, ilist, instr, next_instr,
-                                           get_app_instr_xl8(instr) + AARCH64_INSTR_SIZE);
-             continue;
-+        }
-+#endif
-+
+@@ -2028,6 +2031,22 @@ d_r_mangle(dcontext_t *dcontext, instrlist_t *ilist, uint *flags DR_PARAM_INOUT,
+         }
+ #endif
+ 
 +#if defined(X86) && defined(X64)
 +        /* Preserve a step before address mangling replaces its application instruction. */
 +        if (!single_step_instrumented && dcontext->single_step_addr != NULL && instr_is_app(instr) &&
@@ -118,10 +115,13 @@
 +                mangle_single_step(dcontext, ilist, *flags, instr);
 +                single_step_instrumented = true;
 +            }
-         }
- #endif
- 
-@@ -2059,14 +2078,16 @@
++        }
++#endif
++
+ #if defined(X64) || defined(ARM)
+         /* XXX i#1834: We do not limit mangling of pc-relative operands to app instrs,
+          * because we were mangling tool operands before and now our own samples rely
+@@ -2147,14 +2166,16 @@ d_r_mangle(dcontext_t *dcontext, instrlist_t *ilist, uint *flags DR_PARAM_INOUT,
              /* iret is handled in mangle_return. */
              mangle_possible_single_step(dcontext, ilist, instr);
              continue;
@@ -144,13 +144,13 @@
  #endif
 --- a/core/arch/x86/mangle.c
 +++ b/core/arch/x86/mangle.c
-@@ -1836,6 +1836,25 @@
+@@ -1836,6 +1836,25 @@ mangle_return(dcontext_t *dcontext, instrlist_t *ilist, instr_t *instr,
  #endif
      }
  
 +    if (instr_branch_special_exit(instr) && instr_get_opcode(instr) == OP_ret) {
 +        /* Preserve the return target and dispatch without an indirect lookup. */
-+        if (DYNAMO_OPTION(private_ib_in_tls) || TEST(FRAG_SHARED, flags)) {
++        if (DYNAMO_OPTION(private_ib_in_tls) || TESTANY(FRAG_SHARED, flags)) {
 +            insert_shared_get_dcontext(dcontext, ilist, instr, true /*save_xdi*/);
 +            PRE(ilist, instr,
 +                instr_create_save_to_dc_via_reg(dcontext, REG_NULL, REG_XCX,
@@ -172,7 +172,7 @@
      instr_destroy(dcontext, instr);
 --- a/core/arch/x86/x86.asm
 +++ b/core/arch/x86/x86.asm
-@@ -151,6 +151,7 @@
+@@ -151,6 +151,7 @@ DECL_EXTERN(native_module_callout)
  DECL_EXTERN(d_r_dispatch)
  #ifdef DR_APP_EXPORTS
  DECL_EXTERN(dr_app_start_helper)
@@ -180,11 +180,10 @@
  #endif
  DECL_EXTERN(dynamo_process_exit)
  DECL_EXTERN(dynamo_thread_exit)
-@@ -477,6 +478,17 @@
-         add      REG_XSP, PRIV_MCXT_SIZE + FRAME_ALIGNMENT - ARG_SZ
+@@ -479,6 +480,17 @@ GLOBAL_LABEL(dr_app_start:)
          ret
          END_FUNC(dr_app_start)
-+
+ 
 +        DECLARE_EXPORTED_FUNC(dr_app_retakeover)
 +GLOBAL_LABEL(dr_app_retakeover:)
 +        ADD_STACK_ALIGNMENT_NOSEH
@@ -195,19 +194,19 @@
 +        add      REG_XSP, PRIV_MCXT_SIZE + FRAME_ALIGNMENT - ARG_SZ
 +        ret
 +        END_FUNC(dr_app_retakeover)
- 
++
  /*
   * dr_app_take_over - For the client interface, we'll export 'dr_app_take_over'
+  * for consistency with the dr_ naming convention of all exported functions.
 --- a/core/CMakeLists.txt
 +++ b/core/CMakeLists.txt
-@@ -249,20 +249,6 @@
-     set(CORE_SRCS ${CORE_SRCS} ../third_party/libgcc/udivmoddi4.c)
+@@ -265,20 +265,6 @@ if (UNIX)
    endif()
  endif ()
--
+ 
 -if (WIN32 AND NOT X64)
 -  # PR 219380: to avoid __ftol2_sse from libc
--  # FIXME: There is no supported way to suppress a "command line" warning
+-  # XXX: There is no supported way to suppress a "command line" warning
 -  # used to do:
 -  #   $(BUILD)/io.obj: FILTER_CC = 2>&1 | $(GREP) -v "D9035 : option 'QIfist'";
 -  # we just live with it for now:
@@ -218,10 +217,11 @@
 -  set_source_files_properties(io.c COMPILE_FLAGS "/QIfist")
 -  set_source_files_properties(utils.c COMPILE_FLAGS "/QIfist")
 -endif (WIN32 AND NOT X64)
- 
+-
  # XXX: Originally we used _shared (inject_shared, etc.) to mean
  # "shared between multiple libraries", while we've also started using
-@@ -356,12 +342,13 @@
+ # _shared on opnd_shared.c, etc. to mean 'shared between architectures":
+@@ -387,12 +373,13 @@ if (WIN32)
    # separate name "ntdll_imports" to avoid conflicts in containing projects.
    add_library(ntdll_imports SHARED win32/ntdll_imports.c ${ntimp_def})
    # i#1137: ignore 'specified multiple times' linker warnings
@@ -239,7 +239,7 @@
  endif (WIN32)
  
  _DR_get_static_libc_list(static_libc_list)
-@@ -738,7 +725,7 @@
+@@ -782,7 +769,7 @@ else (UNIX)
    if (X64)
      # Xref PR 215395, we currently require DynamoRIO to be loaded in a certain address
      # range.  To be double sure we compile it FIXED for now.
@@ -248,16 +248,7 @@
    endif (X64)
    if (DEBUG)
      set(LD_FLAGS "${LINK_DBG} /release /opt:ref")
-@@ -754,7 +741,7 @@
-     set(LD_FLAGS "${LD_FLAGS} /machine:I386")
-   endif (X64)
-   set(dynamorio_link_flags
--    "${LD_FLAGS} ${ntimp_flags} ${dynamorio_link_flags} /dll /incremental:no")
-+    "${LD_FLAGS} \"${ntimp_flags}\" ${dynamorio_link_flags} /dll /incremental:no")
-   set(dynamorio_link_flags
-     "${dynamorio_link_flags} ${NOLIBC_DLL_ENTRY} ${FORWARD_TO_NTDLL}")
-   # cmake does /out, /implib, and /pdb for us, but we do want map file
-@@ -769,7 +756,7 @@
+@@ -813,7 +800,7 @@ else (UNIX)
      "${dynamorio_link_flags} /export:dynamo_auto_start /export:dynamorio_app_take_over")
    if (APP_EXPORTS)
      set(dynamorio_link_flags
@@ -268,7 +259,7 @@
    endif (APP_EXPORTS)
 --- a/core/dispatch.c
 +++ b/core/dispatch.c
-@@ -166,7 +166,9 @@
+@@ -173,7 +173,9 @@ d_r_dispatch(dcontext_t *dcontext)
       */
      do {
          if (is_in_dynamo_dll(dcontext->next_tag) ||
@@ -279,7 +270,7 @@
              handle_special_tag(dcontext);
          }
          /* Neither hotp_only nor thin_client should have any fragment
-@@ -245,6 +247,8 @@
+@@ -252,6 +254,8 @@ d_r_dispatch(dcontext_t *dcontext)
  bool
  is_stopping_point(dcontext_t *dcontext, app_pc arg_pc)
  {
@@ -288,7 +279,7 @@
  #ifdef DR_APP_EXPORTS
      /* TODO i#4720: Find and update other comparisons to function pointers. */
      app_pc pc = PC_AS_JMP_TGT(dr_get_isa_mode(dcontext), arg_pc);
-@@ -665,6 +669,9 @@
+@@ -676,6 +680,9 @@ dispatch_enter_native(dcontext_t *dcontext)
          (fcache_enter_func_t)convert_data_to_function(PC_AS_JMP_TGT(
              DEFAULT_ISA_MODE, (app_pc)get_fcache_enter_gonative_routine(dcontext)));
      set_last_exit(dcontext, (linkstub_t *)get_native_exec_linkstub());
@@ -298,7 +289,7 @@
      ASSERT_OWN_NO_LOCKS();
      if (dcontext->next_tag == BACK_TO_NATIVE_AFTER_SYSCALL) {
          /* we're simply going native again after an intercepted syscall,
-@@ -973,6 +980,11 @@
+@@ -1004,6 +1011,11 @@ dispatch_enter_dynamorio(dcontext_t *dcontext)
                  dcontext->upcontext.upcontext.exit_reason = EXIT_REASON_SELFMOD;
              } else if (dcontext->upcontext.upcontext.exit_reason ==
                         EXIT_REASON_SINGLE_STEP) {
@@ -308,13 +299,12 @@
 +                    dcontext->single_step_target = NULL;
 +                }
                  /* Delete basic block to generate only one single step exception. */
-                 ASSERT(!TEST(FRAG_SHARED, dcontext->last_fragment->flags));
+                 ASSERT(!TESTANY(FRAG_SHARED, dcontext->last_fragment->flags));
                  fragment_delete(dcontext, dcontext->last_fragment, FRAGDEL_ALL);
-@@ -1000,6 +1012,18 @@
-             }
+@@ -1032,6 +1044,18 @@ dispatch_enter_dynamorio(dcontext_t *dcontext)
          }
      }
-+
+ 
 +#ifdef WINDOWS
 +    if (dcontext->last_exit == get_asynch_linkstub() &&
 +        dcontext->single_step_addr == dcontext->next_tag) {
@@ -322,16 +312,17 @@
 +        get_mcontext(dcontext)->pc = dcontext->next_tag;
 +        flush_fragments_from_region(
 +            dcontext, dcontext->next_tag, 1,
-+            false /*don't force synchall*/,
++            false /*don't force synchall*/, THREAD_SYNCH_NO_LOCKS_NO_XFER,
 +            NULL /*flush_completion_callback*/, NULL /*user_data*/);
 +    }
 +#endif
- 
++
      /* make sure to tell flushers that we are now going to be mucking
       * with link info
+      */
 --- a/core/dynamo.c
 +++ b/core/dynamo.c
-@@ -1767,6 +1767,7 @@
+@@ -1778,6 +1778,7 @@ initialize_dynamo_context(dcontext_t *dcontext)
      dcontext->whereami = DR_WHERE_APP;
      dcontext->next_tag = NULL;
      dcontext->native_exec_postsyscall = NULL;
@@ -339,7 +330,7 @@
      memset(dcontext->native_retstack, 0, sizeof(dcontext->native_retstack));
      dcontext->native_retstack_cur = 0;
      dcontext->isa_mode = DEFAULT_ISA_MODE;
-@@ -1893,6 +1894,10 @@
+@@ -1904,6 +1905,10 @@ create_callback_dcontext(dcontext_t *old_dcontext)
      new_dcontext->priv_nt_rpc = old_dcontext->priv_nt_rpc;
      new_dcontext->app_nls_cache = old_dcontext->app_nls_cache;
      new_dcontext->priv_nls_cache = old_dcontext->priv_nls_cache;
@@ -350,7 +341,7 @@
      new_dcontext->app_static_tls = old_dcontext->app_static_tls;
      new_dcontext->priv_static_tls = old_dcontext->priv_static_tls;
      new_dcontext->app_stack_limit = old_dcontext->app_stack_limit;
-@@ -2783,6 +2788,21 @@
+@@ -2840,6 +2845,21 @@ dr_app_cleanup(void)
      return dynamorio_app_exit();
  }
  
@@ -374,15 +365,15 @@
  dr_app_start_helper(priv_mcontext_t *mc)
 --- a/core/globals.h
 +++ b/core/globals.h
-@@ -413,6 +413,7 @@
+@@ -418,6 +418,7 @@ typedef struct _client_data_t {
       * but only upon failures.
       */
      dr_error_code_t error_code;
 +    bool thread_events_initialized;
- } client_data_t;
  
- #ifdef UNIX
-@@ -780,6 +781,8 @@
+     /* Flag for dr_invoke_syscall_as_app(). */
+     bool skip_client_syscall_events;
+@@ -794,6 +795,8 @@ struct _dcontext_t {
      void *priv_nt_rpc;
      void *app_nls_cache;
      void *priv_nls_cache;
@@ -391,7 +382,7 @@
      void *app_static_tls;
      void *priv_static_tls;
      void *app_stack_limit;
-@@ -913,6 +916,7 @@
+@@ -927,6 +930,7 @@ struct _dcontext_t {
       * d_r_dispatch() for native_exec syscalls
       */
      app_pc native_exec_postsyscall;
@@ -399,7 +390,7 @@
  
      /* Stack of app return addresses and stack locations of callsites where we
       * called into a native module.
-@@ -985,6 +989,7 @@
+@@ -999,6 +1003,7 @@ struct _dcontext_t {
      /* DR sets this field to indicate that it should forge a single
       * step exception when app comes to that address. */
      app_pc single_step_addr;
@@ -409,7 +400,7 @@
      bool nudge_thread;             /* True only if this is a nudge thread. */
 --- a/core/ir/x86/instr.c
 +++ b/core/ir/x86/instr.c
-@@ -778,15 +778,17 @@
+@@ -796,15 +796,17 @@ instr_is_wow64_syscall(instr_t *instr)
          return false;
      CLIENT_ASSERT(get_syscall_method() == SYSCALL_METHOD_WOW64,
                    "wow64 system call inconsistency");
@@ -438,7 +429,7 @@
           * instr passed here has its translation set.  This also gets the
 --- a/core/lib/instrument.c
 +++ b/core/lib/instrument.c
-@@ -1504,6 +1504,7 @@
+@@ -1512,6 +1512,7 @@ instrument_thread_init(dcontext_t *dcontext, bool client_thread, bool valid_mc)
      if (valid_mc)
          dcontext->client_data->mcontext_in_dcontext = true;
      call_all(thread_init_callbacks, int (*)(void *), (void *)dcontext);
@@ -446,7 +437,7 @@
      if (valid_mc)
          dcontext->client_data->mcontext_in_dcontext = false;
  #ifdef WINDOWS
-@@ -1548,6 +1549,8 @@
+@@ -1556,6 +1557,8 @@ instrument_thread_exit_event(dcontext_t *dcontext)
      if (!dynamo_initialized)
          return;
  
@@ -455,13 +446,13 @@
      /* support dr_get_mcontext() from the exit event */
      dcontext->client_data->mcontext_in_dcontext = true;
      /* Note - currently own initexit lock when this is called (see PR 227619). */
-@@ -6521,6 +6524,13 @@
+@@ -6743,6 +6746,13 @@ dr_get_mcontext_priv(dcontext_t *dcontext, dr_mcontext_t *dmc, priv_mcontext_t *
              *mc = *get_mcontext(dcontext);
          else if (!priv_mcontext_to_dr_mcontext(dmc, get_mcontext(dcontext)))
              return false;
 +#ifdef WINDOWS
 +        /* Expose the real native syscall return site without changing dispatcher control flow. */
-+        if (dmc != NULL && TEST(DR_MC_CONTROL, dmc->flags) &&
++        if (dmc != NULL && TESTANY(DR_MC_CONTROL, dmc->flags) &&
 +            (dcontext->client_data->in_pre_syscall || dcontext->client_data->in_post_syscall) &&
 +            dcontext->native_exec_postsyscall != NULL)
 +            dmc->pc = dcontext->native_exec_postsyscall;
@@ -471,7 +462,7 @@
  
 --- a/core/loader_shared.c
 +++ b/core/loader_shared.c
-@@ -245,8 +245,11 @@
+@@ -249,8 +249,11 @@ loader_exit(void)
      vmvector_delete_vector(GLOBAL_DCONTEXT, modlist_areas);
      release_recursive_lock(&privload_lock);
      DELETE_RECURSIVE_LOCK(privload_lock);
@@ -486,7 +477,7 @@
  void
 --- a/core/native_exec.c
 +++ b/core/native_exec.c
-@@ -98,10 +98,20 @@
+@@ -99,10 +99,20 @@ is_dr_native_pc(app_pc pc)
      return false;
  }
  
@@ -508,18 +499,18 @@
  }
  
  bool
-@@ -352,6 +362,11 @@
-     *get_mcontext(dcontext) = *mc;
+@@ -354,6 +364,11 @@ back_from_native_common(dcontext_t *dcontext, priv_mcontext_t *mc, app_pc target
      /* clear pc */
      get_mcontext(dcontext)->pc = 0;
-+
+ 
 +#ifdef WINDOWS
 +    /* Restore private thread state before dispatching on the runtime stack. */
 +    swap_peb_pointer(dcontext, true /*to priv*/);
 +#endif
- 
++
      DOLOG(2, LOG_TOP, {
          byte *cur_esp;
+         GET_STACK_PTR(cur_esp);
 --- a/core/synch.c
 +++ b/core/synch.c
 @@ -43,6 +43,9 @@
@@ -532,7 +523,7 @@
  
  extern vm_area_vector_t *fcache_unit_areas; /* from fcache.c */
  
-@@ -383,6 +386,28 @@
+@@ -383,6 +386,28 @@ translate_mcontext(thread_record_t *trec, priv_mcontext_t *mcontext, bool restor
      recreate_success_t success;
      bool native_translate = false;
      ASSERT(tsd->pending_synch_count >= 0);
@@ -561,7 +552,7 @@
      /* check if native thread */
      if (is_thread_currently_native(trec)) {
          /* running natively, no need to translate unless at do_syscall for an
-@@ -536,6 +561,10 @@
+@@ -536,6 +561,10 @@ at_safe_spot(thread_record_t *trec, priv_mcontext_t *mc,
  {
      bool safe = false;
  
@@ -572,7 +563,7 @@
      if (waiting_at_safe_spot(trec, desired_state))
          return true;
  
-@@ -1972,9 +2001,11 @@
+@@ -2014,9 +2043,11 @@ detach_set_mcontext_helper(thread_record_t *thread)
  {
      priv_mcontext_t mc;
      LOG(GLOBAL, LOG_ALL, 2, "Detach: translating " TIDFMT "\n", thread);
@@ -587,7 +578,7 @@
      /* For a thread at a syscall, we use SA_RESTART for our suspend signal,
       * so the kernel will adjust the restart point back to the syscall for us
       * where expected.  This is an artifical signal we're introducing, so an
-@@ -1995,11 +2026,11 @@
+@@ -2037,11 +2068,11 @@ detach_set_mcontext_helper(thread_record_t *thread)
      if (!thread->under_dynamo_control) {
          LOG(GLOBAL, LOG_ALL, 1, "Detach : thread " TIDFMT " already running natively\n",
              thread->id);
@@ -604,26 +595,24 @@
      }
      detach_finalize_translation(thread, &mc);
      LOG(GLOBAL, LOG_ALL, 1, "Detach: pc=" PFX " for thread " TIDFMT "\n", mc.pc,
---- a/core/translate.c
-+++ b/core/translate.c
-@@ -455,6 +455,14 @@
-                                              &offs)) {
-             r = reg - REG_START_SPILL;
-             ASSERT(r < REG_SPILL_NUM);
-+#if defined(X86) && defined(X64)
-+            /* The trace comparison target does not replace the saved app RAX. */
-+            if (spill_tls && spill && reg == REG_RAX &&
-+                offs == os_tls_offset(INDIRECT_STUB_SPILL_SLOT) &&
-+                walk->reg_tls[r] &&
-+                walk->reg_spill_offs[r] == os_tls_offset(PREFIX_XAX_SPILL_SLOT))
-+                return;
-+#endif
-             IF_ARM({
-                 /* Ignore the spill of r0 into TLS for syscall restart
-                  * XXX: we're assuming it's immediately prior to the syscall.
 --- a/core/win32/callback.c
 +++ b/core/win32/callback.c
-@@ -396,6 +396,7 @@
+@@ -163,9 +163,14 @@ typedef struct _intercept_map_elem_t {
+     struct _intercept_map_elem_t *next;
+ } intercept_map_elem_t;
+ 
++/* Hashed pages that hold hooked app code let lookups for other code skip the list. */
++#define INTERCEPT_PAGE_SLOTS 4096
++
+ typedef struct _intercept_map_t {
+     intercept_map_elem_t *head;
+     intercept_map_elem_t *tail;
++    app_pc pages[INTERCEPT_PAGE_SLOTS];
++    bool pages_full;
+ } intercept_map_t;
+ 
+ static intercept_map_t *intercept_map;
+@@ -396,6 +401,7 @@ if (!assume_xsp)
        # dcontext for initializing thread (where we actually use the app's
        # stack) or exiting thread
        # If we are already on the d_r_initstack, should just continue to use it.
@@ -631,7 +620,7 @@
        # need to check if already on d_r_initstack
        # assumes eflags, but we already did on this path for checking dstack
        mov $INITSTACK, xcx
-@@ -408,6 +409,7 @@
+@@ -408,6 +414,7 @@ if (!assume_xsp)
        # record stack method: using dstack/d_r_initstack unmodified
        push $2
        jmp have_stack_now
@@ -639,7 +628,7 @@
      grab_initstack:
        mov $1, ecx # upper 32 bits zeroed on x64
       if x64 # can't directly address initstack_mutex or initstack_app_xsp
-@@ -888,12 +890,15 @@
+@@ -888,12 +895,15 @@ copy_app_code(dcontext_t *dcontext, const byte *start_pc, byte *buf, size_t size
   * aligned and thus if the caller wants a hot-patchable target it must
   * have another layer of indirection.
   */
@@ -655,7 +644,7 @@
      instrlist_t ilist;
      instr_t *inst, *push_start, *push_start2 = NULL;
      instr_t *decision = NULL, *alt_decision = NULL, *alt_after = NULL;
-@@ -994,25 +999,58 @@
+@@ -994,25 +1004,58 @@ emit_intercept_code(dcontext_t *dcontext, byte *pc, intercept_function_t callee,
          /* use d_r_initstack to avoid any assumptions about app xsp */
          /* first check if we are already on it */
          APP(&ilist, no_local_stack);
@@ -733,17 +722,94 @@
          APP(&ilist, grab_initstack);
          APP(&ilist,
              INSTR_CREATE_mov_imm(dcontext,
-@@ -1317,6 +1355,9 @@
-         insert_let_go_cleanup(dcontext, pc, &ilist, decision, assume_xsp,
+@@ -1318,6 +1361,9 @@ emit_intercept_code(dcontext_t *dcontext, byte *pc, intercept_function_t callee,
                                assume_not_on_dstack, action_after);
      }
-+
+ 
 +    if (original_code != NULL)
 +        APP(&ilist, original_code);
- 
++
      /* Now encode the instructions, first setting the offset fields. */
      len = 0;
-@@ -2668,10 +2709,12 @@
+     push_pc = NULL;
+@@ -1365,6 +1411,52 @@ emit_intercept_code(dcontext_t *dcontext, byte *pc, intercept_function_t callee,
+ }
+ #undef APP
+ 
++static uint
++intercept_page_slot(app_pc page)
++{
++    ptr_uint_t number = (ptr_uint_t)page >> 12;
++    return (uint)(number ^ (number >> 12)) & (INTERCEPT_PAGE_SLOTS - 1);
++}
++
++/* Caller holds map_intercept_pc_lock.  Pages stay listed after unmapping; a stale page only costs a scan. */
++static void
++add_intercept_pages(app_pc start, size_t length)
++{
++    app_pc page;
++    for (page = (app_pc)PAGE_START(start); length > 0 && page < start + length; page += PAGE_SIZE) {
++        uint slot = intercept_page_slot(page), probe;
++        for (probe = 0; probe < INTERCEPT_PAGE_SLOTS; probe++) {
++            if (intercept_map->pages[slot] == page)
++                break;
++            if (intercept_map->pages[slot] == NULL) {
++                intercept_map->pages[slot] = page;
++                break;
++            }
++            slot = (slot + 1) & (INTERCEPT_PAGE_SLOTS - 1);
++        }
++        if (probe == INTERCEPT_PAGE_SLOTS)
++            intercept_map->pages_full = true;
++    }
++}
++
++static bool
++may_be_intercepted_page(app_pc pc)
++{
++    app_pc page = (app_pc)PAGE_START(pc);
++    uint slot = intercept_page_slot(page), probe;
++    if (intercept_map->pages_full)
++        return true;
++    for (probe = 0; probe < INTERCEPT_PAGE_SLOTS; probe++) {
++        app_pc listed = intercept_map->pages[slot];
++        if (listed == page)
++            return true;
++        if (listed == NULL)
++            return false;
++        slot = (slot + 1) & (INTERCEPT_PAGE_SLOTS - 1);
++    }
++    return true;
++}
++
+ static void
+ map_intercept_pc_to_app_pc(byte *interception_pc, app_pc original_app_pc,
+                            size_t displace_length, size_t orig_length,
+@@ -1380,6 +1472,11 @@ map_intercept_pc_to_app_pc(byte *interception_pc, app_pc original_app_pc,
+     elem->hook_occludes_instrs = hook_occludes_instrs;
+     elem->next = NULL;
+ 
++    /* Publish the hooked pages before the element so lookups never skip a listed hook. */
++    d_r_mutex_lock(&map_intercept_pc_lock);
++    add_intercept_pages(original_app_pc, orig_length);
++    d_r_mutex_unlock(&map_intercept_pc_lock);
++
+     d_r_mutex_lock(&map_intercept_pc_lock);
+ 
+     if (intercept_map->head == NULL) {
+@@ -1507,7 +1604,10 @@ get_intercept_pc_from_app_pc(app_pc pc, bool occlusions_only, bool exclude_start
+ bool
+ is_intercepted_app_pc(app_pc pc, byte **interception_pc)
+ {
+-    intercept_map_elem_t *iter = intercept_map->head;
++    intercept_map_elem_t *iter;
++    if (!may_be_intercepted_page(pc))
++        return false;
++    iter = intercept_map->head;
+     while (iter != NULL) {
+         /* i#268: respond for any pc not just the first.
+          * XXX: do we handle app targeting middle of hook?
+@@ -2668,10 +2768,12 @@ intercept_syscall_wrapper(byte **ptgt_pc /* IN/OUT */, intercept_function_t prof
      }
      instrlist_clear(dcontext, &ilist);
  
@@ -756,7 +822,7 @@
  
      /* Map interception buffer PCs to original app PCs */
      if (is_in_interception_buffer(pc)) {
-@@ -3564,11 +3607,36 @@
+@@ -3564,11 +3666,36 @@ PVOID SystemArgument2)
   */
  static int apc_context_xsp_offs; /* updated by check_apc_context_offset() */
  #define APC_TARGET_XSP_OFFS IF_X64_ELSE(0x18, 0)
@@ -794,7 +860,7 @@
  intercept_apc(app_state_at_intercept_t *state)
  {
      CONTEXT *cxt;
-@@ -3577,6 +3645,20 @@
+@@ -3577,6 +3704,20 @@ intercept_apc(app_state_at_intercept_t *state)
       * We try to verify that at interception time via check_apc_context_offset().
       */
      cxt = ((CONTEXT *)(state->mc.xsp + apc_context_xsp_offs));
@@ -815,30 +881,30 @@
  
      /* this might be a new thread */
      possible_new_thread_wait_for_dr_init(cxt);
-@@ -4031,6 +4113,11 @@
+@@ -4039,6 +4180,11 @@ intercept_nt_continue(CONTEXT *cxt, int flag)
               * from pre_syscall, prior to entering cache)
               */
              dcontext->asynch_target = (app_pc)cxt->CXT_XIP;
-+            if (TEST(0x100, cxt->EFlags)) {
++            if (TESTANY(0x100, cxt->EFlags)) {
 +                /* Run one application instruction before delivering the debugger's step. */
 +                dcontext->single_step_addr = dcontext->asynch_target;
 +                cxt->EFlags &= ~0x100;
 +            }
              /* Point Xip to allow dynamo to retain control
-              * FIXME: w/ stateless handling here, can point at fcache_return
+              * XXX: w/ stateless handling here, can point at fcache_return
               * like signals do for better performance?
-@@ -4104,6 +4191,10 @@
+@@ -4112,6 +4258,10 @@ intercept_nt_setcontext(dcontext_t *dcontext, CONTEXT *cxt)
           * prior to entering cache)
           */
          dcontext->asynch_target = (app_pc)cxt->CXT_XIP;
-+        if (TEST(0x100, cxt->EFlags)) {
++        if (TESTANY(0x100, cxt->EFlags)) {
 +            dcontext->single_step_addr = dcontext->asynch_target;
 +            cxt->EFlags &= ~0x100;
 +        }
          /* Point Xip to allow dynamo to retain control
-          * FIXME: w/ stateless handling here, can point at fcache_return
+          * XXX: w/ stateless handling here, can point at fcache_return
           * like signals do for better performance?
-@@ -7584,11 +7675,25 @@
+@@ -7591,11 +7741,25 @@ callback_interception_init_start(void)
      check_apc_context_offset((byte *)KiUserApcDispatcher);
      after_apc_orig_pc = get_pc_after_call((byte *)KiUserApcDispatcher, NULL);
      apc_pc = pc;
@@ -856,7 +922,7 @@
 +    }
 +#else
      pc = intercept_call(pc, (byte *)KiUserApcDispatcher, intercept_apc, 0, /* no arg */
-                         true, /* FIXME: assume esp only until dstack check
+                         true, /* XXX: assume esp only until dstack check
                                 * separated! */
                          AFTER_INTERCEPT_LET_GO, false /* cannot ignore on CTI */,
                          false /* handle CTI */, NULL, NULL);
@@ -866,7 +932,7 @@
       * while we were still initializing. Also the nodemgr etc. use the
 --- a/core/win32/loader.c
 +++ b/core/win32/loader.c
-@@ -147,6 +147,13 @@
+@@ -147,6 +147,13 @@ static void *pre_fls_data;
  static void *pre_nt_rpc;
  /* Isolate TEB->NlsCache: for first thread we need to copy before have dcontext */
  static void *pre_nls_cache;
@@ -879,8 +945,8 @@
 +static void *pre_language_lists[3];
  /* Isolate TEB->ThreadLocalStoragePointer. */
  static void *pre_static_tls;
- /* FIXME i#875: we do not have ntdll!RtlpFlsLock isolated.  Living w/ it for now. */
-@@ -238,6 +245,10 @@
+ /* XXX i#875: we do not have ntdll!RtlpFlsLock isolated.  Living w/ it for now. */
+@@ -238,6 +245,10 @@ os_loader_init_prologue(void)
              pre_fls_data = d_r_get_tls(FLS_DATA_TIB_OFFSET);
              pre_nt_rpc = d_r_get_tls(NT_RPC_TIB_OFFSET);
              pre_nls_cache = d_r_get_tls(NLS_CACHE_TIB_OFFSET);
@@ -891,7 +957,7 @@
              /* Clear state to separate priv from app.
               * XXX: if we attach or something it seems possible that ntdll or user32
               * or some other shared resource might set these and we want to share
-@@ -402,6 +413,11 @@
+@@ -402,6 +413,11 @@ os_loader_thread_init_prologue(dcontext_t *dcontext)
                  dcontext->priv_fls_data = d_r_get_tls(FLS_DATA_TIB_OFFSET);
                  dcontext->priv_nt_rpc = d_r_get_tls(NT_RPC_TIB_OFFSET);
                  dcontext->priv_nls_cache = d_r_get_tls(NLS_CACHE_TIB_OFFSET);
@@ -903,7 +969,7 @@
                  dcontext->app_fls_data = pre_fls_data;
                  dcontext->app_nt_rpc = pre_nt_rpc;
                  dcontext->app_nls_cache = pre_nls_cache;
-@@ -425,6 +441,8 @@
+@@ -425,6 +441,8 @@ os_loader_thread_init_prologue(dcontext_t *dcontext)
                  dcontext->priv_fls_data = NULL;
                  dcontext->priv_nt_rpc = NULL;
                  dcontext->priv_nls_cache = NULL;
@@ -912,11 +978,10 @@
              }
              if (should_swap_teb_static_tls()) {
                  dcontext->app_static_tls = NULL;
-@@ -711,6 +729,14 @@
-                     dcontext->app_nls_cache = cur_nls_cache;
+@@ -712,6 +730,14 @@ swap_peb_pointer_ex(dcontext_t *dcontext, bool to_priv, dr_state_flags_t flags)
                      set_teb_field(dcontext, NLS_CACHE_TIB_OFFSET,
                                    dcontext->priv_nls_cache);
-+                }
+                 }
 +                for (uint index = 0; index < BUFFER_SIZE_ELEMENTS(language_list_offsets); ++index) {
 +                    void *current = get_teb_field(dcontext, language_list_offsets[index]);
 +                    if (current != dcontext->priv_language_lists[index]) {
@@ -924,10 +989,11 @@
 +                        set_teb_field(dcontext, language_list_offsets[index],
 +                                      dcontext->priv_language_lists[index]);
 +                    }
-                 }
++                }
              }
-             if (TEST(DR_STATE_TEB_MISC, flags) && should_swap_teb_static_tls()) {
-@@ -757,6 +783,14 @@
+             if (TESTANY(DR_STATE_TEB_MISC, flags) && should_swap_teb_static_tls()) {
+                 if (dcontext->priv_static_tls !=
+@@ -757,6 +783,14 @@ swap_peb_pointer_ex(dcontext_t *dcontext, bool to_priv, dr_state_flags_t flags)
                      set_teb_field(dcontext, NLS_CACHE_TIB_OFFSET,
                                    dcontext->app_nls_cache);
                  }
@@ -940,9 +1006,9 @@
 +                    }
 +                }
              }
-             if (TEST(DR_STATE_TEB_MISC, flags) && should_swap_teb_static_tls()) {
+             if (TESTANY(DR_STATE_TEB_MISC, flags) && should_swap_teb_static_tls()) {
                  if (dcontext->app_static_tls !=
-@@ -825,6 +859,8 @@
+@@ -828,6 +862,8 @@ restore_peb_pointer_for_thread(dcontext_t *dcontext)
          set_teb_field(dcontext, NT_RPC_TIB_OFFSET, dcontext->app_nt_rpc);
          LOG(THREAD, LOG_LOADER, 3, "restored app fls to " PFX "\n", dcontext->app_nt_rpc);
          set_teb_field(dcontext, NLS_CACHE_TIB_OFFSET, dcontext->app_nls_cache);
@@ -951,27 +1017,12 @@
          LOG(THREAD, LOG_LOADER, 3, "restored app nls_cache to " PFX "\n",
              dcontext->app_nls_cache);
      }
---- a/core/win32/module.c
-+++ b/core/win32/module.c
-@@ -399,7 +399,7 @@
-     d_r_mutex_lock(&v->lock);
-     /* linear search, we don't have a find_predecessor on module_info_t's to get i */
-     for (i = 0; i < v->length; i++) {
--        if (start == v->buf[i].start && end == v->buf[i].end) {
-+        if (start == v->buf[i].start && end >= v->buf[i].end) {
-             exports_table = v->buf[i].exports_table;
-             exports_size = v->buf[i].exports_size;
-             break;
 --- a/core/win32/ntdll.c
 +++ b/core/win32/ntdll.c
-@@ -438,10 +438,41 @@
+@@ -438,10 +438,41 @@ syscalls_init()
      app_pc int_target = pc + 9;
      ushort check = *((ushort *)(int_target));
      HMODULE ntdllh = get_ntdll_base();
--
--    if (!windows_version_init(syscalls_init_get_num(ntdllh, SYS_GetContextThread),
--                              syscalls_init_get_num(ntdllh, SYS_AllocateVirtualMemory)))
--        return false;
 +    HMODULE number_source = ntdllh;
 +    HANDLE section = NULL;
 +    void *clean_image = NULL;
@@ -1003,14 +1054,17 @@
 +        } else
 +            clean_image = NULL;
 +    }
-+
+ 
+-    if (!windows_version_init(syscalls_init_get_num(ntdllh, SYS_GetContextThread),
+-                              syscalls_init_get_num(ntdllh, SYS_AllocateVirtualMemory)))
+-        return false;
 +    if (!windows_version_init(syscalls_init_get_num(number_source, SYS_GetContextThread),
 +                              syscalls_init_get_num(number_source, SYS_AllocateVirtualMemory)))
 +        goto cleanup;
      ASSERT(syscalls != NULL);
  
      /* We check the 10th and 11th bytes to identify the gateway.
-@@ -622,9 +653,9 @@
+@@ -622,9 +653,9 @@ syscalls_init()
          app_pc wrapper;
          ASSERT(ntdllh != NULL);
          for (i = 0; i < SYS_MAX; i++) {
@@ -1022,7 +1076,7 @@
              if (wrapper != NULL && !ALLOW_HOOKER(wrapper)) {
                  syscalls[i] = *((int *)((wrapper) + SYSNUM_OFFS));
              }
-@@ -650,7 +681,11 @@
+@@ -650,7 +681,11 @@ syscalls_init()
              }
          });
      }
@@ -1037,7 +1091,7 @@
  /* Returns true if machine is using the Ki*SysCall routines (indirection via vsyscall
 --- a/core/win32/os.c
 +++ b/core/win32/os.c
-@@ -1667,6 +1667,10 @@
+@@ -1669,6 +1669,10 @@ os_thread_init(dcontext_t *dcontext, void *os_data)
      os_thread_data_t *ostd = (os_thread_data_t *)heap_alloc(
          dcontext, sizeof(os_thread_data_t) HEAPACCT(ACCT_OTHER));
      dcontext->os_field = (void *)ostd;
@@ -1048,7 +1102,7 @@
      /* init ostd fields here */
      ostd->stack_base = NULL;
      ostd->stack_top = NULL;
-@@ -1701,6 +1705,8 @@
+@@ -1703,6 +1707,8 @@ os_thread_exit(dcontext_t *dcontext, bool other_thread)
  #    ifdef DEBUG
      /* for non-debug we do fast exit path and don't free local heap */
      /* clean up ostd fields here */
@@ -1057,7 +1111,7 @@
      heap_free(dcontext, ostd, sizeof(os_thread_data_t) HEAPACCT(ACCT_OTHER));
  #    endif
  }
-@@ -2109,9 +2115,14 @@
+@@ -2113,9 +2119,14 @@ os_take_over_exit(void)
          LOG(GLOBAL, LOG_THREADS, 1,
              "Reverting attached-but-never-scheduled thread " TIDFMT "\n", data->tid);
          if (nt_thread_suspend(handle, NULL) && NT_SUCCESS(nt_get_context(handle, cxt))) {
@@ -1075,7 +1129,7 @@
                  SYSLOG_INTERNAL_WARNING(
                      "Failed to resume attached-but-never-scheduled thread " TIDFMT,
                      data->tid);
-@@ -2529,6 +2540,28 @@
+@@ -2533,6 +2544,28 @@ os_take_over_thread(dcontext_t *dcontext, HANDLE hthread, thread_id_t tid, bool
          NTSTATUS res;
          takeover_data_t *data;
          void *already_taken_over;
@@ -1104,7 +1158,7 @@
          /* i#1443: avoid self-interp on threads that are waiting at our hook
           * for DR to initialize.  We have to check two things: first, whether
           * the context is in DR; second, whether flagged (to cover the thread
-@@ -5157,33 +5190,31 @@
+@@ -5161,33 +5194,31 @@ os_thread_terminate(thread_record_t *tr)
  bool
  thread_get_mcontext(thread_record_t *tr, priv_mcontext_t *mc)
  {
@@ -1148,7 +1202,7 @@
  
 --- a/core/win32/os_private.h
 +++ b/core/win32/os_private.h
-@@ -60,6 +60,8 @@
+@@ -60,6 +60,8 @@ typedef struct _os_thread_data_t {
      byte *stack_base;
      byte *stack_top;
      bool teb_stack_no_longer_valid;
@@ -1157,7 +1211,7 @@
  } os_thread_data_t;
  
  /* pc values delimiting dynamo dll image */
-@@ -336,7 +338,7 @@
+@@ -336,7 +338,7 @@ os_rename_file_in_directory(DR_PARAM_IN HANDLE rootdir, const wchar_t *orig_name
  /* in callback.c ***************************************************/
  
  /* i#2138: on Win10-x64 extra space is needed for dr_syscall_intercept_natively. */
@@ -1169,18 +1223,18 @@
 --- a/core/win32/resources.rc
 +++ b/core/win32/resources.rc
 @@ -52,6 +52,9 @@
- # undef ASSEMBLE_WITH_MASM
+ #    undef ASSEMBLE_WITH_MASM
  #endif
  
 +#undef X64
 +#undef DR_HOST_X86
 +#undef DR_HOST_X64
  #include "configure.h"
- #include "winresrc.h"  /* avoiding winres.h from MFC */
+ #include "winresrc.h" /* avoiding winres.h from MFC */
  
 --- a/core/win32/syscall.c
 +++ b/core/win32/syscall.c
-@@ -80,10 +80,11 @@
+@@ -80,10 +80,11 @@ app_pc KiFastSystemCallRet_address = NULL;
  /* i#1230: we support a limited number of extra interceptions.
   * We add extra slots to all of the arrays.
   */
@@ -1193,7 +1247,7 @@
  
  const char *SYS_CONST syscall_names[TRAMPOLINE_MAX] = {
  #define SYSCALL(name, act, nargs, arg32, ntsp0, ntsp3, ntsp4, w2k, xp, wow64, xp64,     \
-@@ -664,6 +665,19 @@
+@@ -664,6 +665,19 @@ syscall_while_native(app_state_at_intercept_t *state)
       * be required to avoid infinite loop on error here!
       */
      STATS_INC(num_syscall_trampolines);
@@ -1213,7 +1267,7 @@
      if (dcontext == NULL) {
          /* unknown thread */
          return AFTER_INTERCEPT_LET_GO; /* do syscall natively */
-@@ -847,7 +861,7 @@
+@@ -847,7 +861,7 @@ intercept_native_syscall(int SYSnum)
       * We do NOT ignore SetContextThread or suspension/resumption, since
       * the target could be in DR!
       */
@@ -1222,7 +1276,7 @@
          (!DYNAMO_OPTION(native_exec_hook_create_thread) && SYSnum == SYS_CreateThread) ||
          SYSnum == SYS_WriteVirtualMemory)
          return false;
-@@ -867,8 +881,15 @@
+@@ -867,8 +881,15 @@ init_syscall_trampolines(void)
              fpo_adjustment = &syscall_trampoline_gbop_fpo_offset[i];
  #endif
  
@@ -1238,9 +1292,9 @@
 +            if (syscall_trampoline_hook_pc[i] == NULL)
 +                continue;
              syscall_trampoline_pc[i] =
-                 /* FIXME: would like to use static references to entry points -- yet,
+                 /* XXX: would like to use static references to entry points -- yet,
                   * set of those we care about varies dynamically by platform, and
-@@ -916,6 +937,18 @@
+@@ -916,6 +937,18 @@ exit_syscall_trampolines(void)
          }
          DEBUG_DECLARE(else ASSERT(syscall_trampoline_pc[i] == NULL));
      }
@@ -1259,7 +1313,7 @@
  }
  
  #ifdef DEBUG
-@@ -2030,6 +2063,13 @@
+@@ -2030,6 +2063,13 @@ presys_SetContextThread(dcontext_t *dcontext, reg_t *param_base)
      priv_mcontext_t *mc = get_mcontext(dcontext);
      HANDLE thread_handle = (HANDLE)sys_param(dcontext, param_base, 0);
      CONTEXT *cxt = (CONTEXT *)sys_param(dcontext, param_base, 1);
@@ -1273,22 +1327,23 @@
      thread_id_t tid = thread_handle_to_tid(thread_handle);
      bool intercept = true;
      bool execute_syscall = true;
-@@ -2052,7 +2092,7 @@
+@@ -2052,8 +2092,7 @@ presys_SetContextThread(dcontext_t *dcontext, reg_t *param_base)
          thread_record_t *tr = thread_lookup(tid);
          CONTEXT *my_cxt;
          NTSTATUS res;
--        const thread_synch_state_t desired_state = THREAD_SYNCH_VALID_MCONTEXT;
+-        const thread_synch_state_t desired_state =
+-            (const thread_synch_state_t)THREAD_SYNCH_VALID_MCONTEXT;
 +        const thread_synch_permission_t desired_state = THREAD_SYNCH_VALID_MCONTEXT;
          DEBUG_DECLARE(thread_synch_result_t synch_res;)
          ASSERT(tr != NULL);
          SELF_PROTECT_LOCAL(tr->dcontext, WRITABLE);
-@@ -2068,10 +2108,9 @@
+@@ -2069,10 +2108,9 @@ presys_SetContextThread(dcontext_t *dcontext, reg_t *param_base)
                            THREAD_SYNCH_SUSPEND_FAILURE_IGNORE);
          ASSERT(synch_res == THREAD_SYNCH_RESULT_SUCCESS);
          copy_mcontext(&mcontext, mc);
 -        if (!TESTALL(CONTEXT_CONTROL /*2 bits so ALL*/, cxt->ContextFlags)) {
 -            /* app didn't request pc so we'd better get it now.
--             * FIXME: this isn't transparent as we have to clobber
+-             * XXX: this isn't transparent as we have to clobber
 -             * fields in the app cxt: should restore in post-syscall.
 +        if (!TESTALL(CONTEXT_DR_STATE_NO_YMM, cxt->ContextFlags)) {
 +            /* NtContinue at a synchronization point resumes from runtime registers.
@@ -1296,7 +1351,7 @@
               */
              DWORD cxt_flags = CONTEXT_DR_STATE;
              size_t bufsz = nt_get_context_size(cxt_flags);
-@@ -2080,26 +2119,48 @@
+@@ -2081,26 +2119,48 @@ presys_SetContextThread(dcontext_t *dcontext, reg_t *param_base)
              STATS_INC(num_app_setcontext_no_control);
              if (thread_get_context(tr, alt_cxt) &&
                  translate_context(tr, alt_cxt, true /*set memory*/)) {
@@ -1364,7 +1419,7 @@
                  intercept = false;
                  ASSERT_NOT_REACHED();
              }
-@@ -2131,7 +2192,7 @@
+@@ -2132,7 +2192,7 @@ presys_SetContextThread(dcontext_t *dcontext, reg_t *param_base)
  #endif
              my_cxt = global_heap_alloc(CONTEXT_HEAP_SIZE(*my_cxt) HEAPACCT(ACCT_OTHER));
  #ifdef X64
@@ -1373,8 +1428,8 @@
              if (!ALIGNED(my_cxt, 16)) {
                  ASSERT(ALIGNED(my_cxt, 8));
                  my_cxt = (CONTEXT *)(((app_pc)my_cxt) + 8);
-@@ -2148,7 +2209,7 @@
-              * FIXME: if so and thread was waiting we have transparency violation
+@@ -2149,7 +2209,7 @@ presys_SetContextThread(dcontext_t *dcontext, reg_t *param_base)
+              * XXX: if so and thread was waiting we have transparency violation
               */
              ASSERT_CURIOSITY(ok);
 -            SET_RETURN_VAL(tr->dcontext, res);
@@ -1382,20 +1437,21 @@
              /* must wake up thread so it can go to nt_continue_dynamo_start */
              nt_thread_resume(tr->handle, NULL);
              execute_syscall = false;
-@@ -3031,10 +3092,10 @@
+@@ -3091,10 +3151,11 @@ pre_system_call(dcontext_t *dcontext)
      dcontext->sys_param3 = sys_param(dcontext, param_base, 3);
  #endif
  
 -    if (sysnum == syscalls[SYS_Continue]) {
 +    if (sysnum == syscalls[SYS_Continue] || sysnum == syscalls[SYS_ContinueEx]) {
          CONTEXT *cxt = (CONTEXT *)sys_param(dcontext, param_base, 0);
-         /* FIXME : we are going to read and write to cxt, which may be unsafe */
+         /* XXX : we are going to read and write to cxt, which may be unsafe */
 -        int flag = (int)sys_param(dcontext, param_base, 1);
-+        int flag = sysnum == syscalls[SYS_Continue] ? (int)sys_param(dcontext, param_base, 1) : 0;
++        int flag =
++            sysnum == syscalls[SYS_Continue] ? (int)sys_param(dcontext, param_base, 1) : 0;
          LOG(THREAD, LOG_SYSCALLS | LOG_ASYNCH, IF_DGCDIAG_ELSE(1, 2),
              "syscall: NtContinue cxt->Xip=" PFX " flag=" PFX "\n", cxt->CXT_XIP, flag);
          intercept_nt_continue(cxt, flag);
-@@ -3459,7 +3520,7 @@
+@@ -3519,7 +3580,7 @@ postsys_GetContextThread(dcontext_t *dcontext, reg_t *param_base, bool success)
                  preserve_xmm_caller_saved()) {
                  /* PR 264138 */
                  memcpy(CXT_XMM(cxt, 0), CXT_XMM(xlate_cxt, 0),
@@ -1404,7 +1460,7 @@
              }
              if (TESTALL(CONTEXT_YMM_FLAG, cxt->ContextFlags) &&
                  preserve_xmm_caller_saved()) {
-@@ -4776,11 +4837,17 @@
+@@ -4838,11 +4899,17 @@ dr_syscall_intercept_natively(const char *name, int sysnum, int num_args, int wo
          if (intercept_native_syscall(i) && strcmp(syscall_names[i], name) == 0)
              return true;
      }
@@ -1447,16 +1503,24 @@
  elseif ("${CMAKE_VERSION}" VERSION_LESS "3.2")
 --- a/ext/drwrap/drwrap.c
 +++ b/ext/drwrap/drwrap.c
-@@ -186,6 +186,8 @@
-  * hashtable_lock(&wrap_table)
+@@ -184,6 +184,16 @@ static hashtable_t wrap_table;
+  * drhashtable_lock(&wrap_table)
   */
  static void *wrap_lock;
 +/* Block instrumentation reads the table without waiting for callbacks that hold wrap_lock. */
 +static void *wrap_table_rwlock;
++
++static uint
++wrap_table_hash(void *key)
++{
++    /* Function entries are usually 16-byte aligned, so mix high bits into the bucket bits. */
++    unsigned long long value = (unsigned long long)(ptr_uint_t)key;
++    return (uint)((value * 0x9E3779B97F4A7C15ULL) >> 32);
++}
  
  static void
  wrap_entry_free(void *v)
-@@ -221,7 +223,13 @@
+@@ -219,7 +229,13 @@ typedef enum _drwrap_where_t {
      DRWRAP_WHERE_POST_FUNC
  } drwrap_where_t;
  
@@ -1470,90 +1534,46 @@
      int wrap_level;
      /* record which wrap routine */
      app_pc last_wrap_func[MAX_WRAP_NESTING];
-@@ -303,6 +311,7 @@
-      */
- #define POST_CALL_PRIOR_BYTES_STORED 6 /* max normal call size */
-     byte prior[POST_CALL_PRIOR_BYTES_STORED];
-+    byte prior_size;
- } post_call_entry_t;
- 
- /* Support for external post-call caching */
-@@ -336,10 +345,15 @@
-     post_call_entry_t *e = (post_call_entry_t *)dr_global_alloc(sizeof(*e));
-     ASSERT(dr_rwlock_self_owns_write_lock(post_call_rwlock), "must hold write lock");
-     e->existing_instrumented = false;
--    if (!fast_safe_read(postcall - POST_CALL_PRIOR_BYTES_STORED,
--                        POST_CALL_PRIOR_BYTES_STORED, e->prior)) {
--        /* notify client somehow?  we'll carry on and invalidate on next bb */
--        memset(e->prior, 0, sizeof(e->prior));
-+    e->prior_size = POST_CALL_PRIOR_BYTES_STORED;
-+    if (!fast_safe_read(postcall - e->prior_size, e->prior_size, e->prior)) {
-+#ifdef X86
-+        /* An E8 near call is complete without a byte from the preceding page. */
-+        if (fast_safe_read(postcall - 5, 5, e->prior) && e->prior[0] == 0xe8)
-+            e->prior_size = 5;
-+        else
-+#endif
-+            e->prior_size = 0;
-     }
-     if (!hashtable_add(&post_call_table, (void *)postcall, (void *)e)) {
-         NOTIFY(2, "%s: failed to add %p external=%d\n", __FUNCTION__, postcall, external);
-@@ -364,17 +378,17 @@
-     byte cur[POST_CALL_PRIOR_BYTES_STORED];
-     ASSERT(e != NULL, "invalid param");
-     /* i#673: to avoid all the problems w/ invalidating on delete, we instead
--     * invalidate on lookup.  We store the prior 6 bytes which is the call
-+     * invalidate on lookup.  We store up to 6 bytes including the complete call
-      * instruction, which is what we care about.  Note that it's ok for us
-      * to not be 100% accurate b/c we now use stored-esp on
-      * post-call and so make no assumptions about post-call sites.
-      */
--    if (!fast_safe_read(postcall - POST_CALL_PRIOR_BYTES_STORED,
--                        POST_CALL_PRIOR_BYTES_STORED, cur)) {
-+    if (e->prior_size == 0 ||
-+        !fast_safe_read(postcall - e->prior_size, e->prior_size, cur)) {
-         /* notify client somehow? */
-         return false;
-     }
--    return (memcmp(e->prior, cur, POST_CALL_PRIOR_BYTES_STORED) == 0);
-+    return (memcmp(e->prior, cur, e->prior_size) == 0);
- }
- 
- #ifdef X86
-@@ -989,6 +1003,7 @@
-                       false /*!str_dup*/, false /*!synch*/, post_call_entry_free, NULL,
-                       NULL);
+@@ -989,12 +1005,13 @@ drwrap_init(void)
+                         HASH_INTPTR, false /*!strdup*/, false /*!synch*/,
+                         replace_native_free, NULL, NULL);
+     drhashtable_init_ex(&wrap_table, WRAP_TABLE_HASH_BITS, HASH_INTPTR,
+-                        false /*!str_dup*/, false /*!synch*/, wrap_entry_free, NULL,
+-                        NULL);
++                        false /*!str_dup*/, false /*!synch*/, wrap_entry_free,
++                        wrap_table_hash, NULL);
+     drhashtable_init_ex(&post_call_table, POST_CALL_TABLE_HASH_BITS, HASH_INTPTR,
+                         false /*!str_dup*/, false /*!synch*/, post_call_entry_free, NULL,
+                         NULL);
      post_call_rwlock = dr_rwlock_create();
 +    wrap_table_rwlock = dr_rwlock_create();
      /* This lock may have been set up by drwrap_set_global_flags() (in this thread). */
      if (wrap_lock == NULL)
          wrap_lock = dr_recurlock_create();
-@@ -1072,6 +1087,7 @@
-     hashtable_delete(&wrap_table);
-     hashtable_delete(&post_call_table);
+@@ -1078,6 +1095,7 @@ drwrap_exit(void)
+     drhashtable_delete(&wrap_table);
+     drhashtable_delete(&post_call_table);
      dr_rwlock_destroy(post_call_rwlock);
 +    dr_rwlock_destroy(wrap_table_rwlock);
      dr_recurlock_destroy(wrap_lock);
      wrap_lock = NULL; /* For early drwrap_set_global_flags() after re-attach. */
      global_flags = 0; /* For re-attach. */
-@@ -1120,6 +1136,11 @@
-     int i;
+@@ -1127,6 +1145,11 @@ drwrap_thread_exit(void *drcontext)
      for (i = 0; i < MAX_WRAP_NESTING; i++) {
          drwrap_free_user_data(drcontext, pt, i);
-+    }
+     }
 +    while (pt->pending_wrap_flushes != NULL) {
 +        pending_wrap_flush_t *pending = pt->pending_wrap_flushes;
 +        pt->pending_wrap_flushes = pending->next;
 +        dr_thread_free(drcontext, pending, sizeof(*pending));
-     }
++    }
      dr_thread_free(drcontext, pt, sizeof(*pt));
  }
-@@ -1790,6 +1811,19 @@
-     ASSERT(!dr_recurlock_self_owns(wrap_lock), "cannot hold lock while flushing");
-     if (!dr_unlink_flush_region(func, 1))
+ 
+@@ -1798,6 +1821,19 @@ drwrap_flush_func(app_pc func)
          ASSERT(false, "wrap update flush failed");
-+}
-+
+ }
+ 
 +static void
 +drwrap_flush_pending_wraps(void *drcontext, per_thread_t *pt)
 +{
@@ -1565,14 +1585,16 @@
 +        drwrap_flush_func(pending->func);
 +        dr_thread_free(drcontext, pending, sizeof(*pending));
 +    }
- }
- 
++}
++
  static app_pc
-@@ -2021,18 +2055,7 @@
+ get_retaddr_from_stack(reg_t xsp)
+ {
+@@ -2028,18 +2064,7 @@ drwrap_in_callee(void *arg1, reg_t xsp _IF_NOT_X86(IF_RISCV64_ELSE(reg_t ra, reg
  
      app_pc retaddr =
          IF_X86_ELSE(get_retaddr_from_stack(xsp), (app_pc)IF_AARCHXX_ELSE(lr, ra));
--    if (TEST(DRWRAP_REPLACE_RETADDR, global_flags)) {
+-    if (wrap != NULL && TESTANY(DRWRAP_REPLACE_RETADDR, wrap->flags)) {
 -        /* In case of a tailcall, the return address has already been replaced by
 -         * the sentinel in the stack, we need to retrieve the return address from the
 -         * outer level.
@@ -1588,7 +1610,7 @@
      drwrap_context_init(drcontext, &wrapcxt, pc, &mc, DRWRAP_WHERE_PRE_FUNC, retaddr);
  
      drwrap_in_callee_check_unwind(drcontext, pt, &mc);
-@@ -2130,6 +2153,7 @@
+@@ -2137,6 +2162,7 @@ drwrap_in_callee(void *arg1, reg_t xsp _IF_NOT_X86(IF_RISCV64_ELSE(reg_t ra, reg
          }
          dr_recurlock_unlock(wrap_lock);
      }
@@ -1596,23 +1618,23 @@
      if (pt->skip[pt->wrap_level]) {
          /* drwrap_skip_call already adjusted the stack and pc */
          /* ensure we have DR_MC_ALL */
-@@ -2267,6 +2291,7 @@
+@@ -2274,6 +2300,7 @@ drwrap_after_callee_func(void *drcontext, per_thread_t *pt, dr_mcontext_t *mc, i
          drvector_init(&toflush, 10, false /*no synch: wrapcxt-local*/, NULL);
-         if (TEST(DRWRAP_NO_FRILLS, global_flags))
+         if (TESTANY(DRWRAP_NO_FRILLS, global_flags))
              dr_recurlock_lock(wrap_lock);
 +        dr_rwlock_write_lock(wrap_table_rwlock);
          for (i = 0; i < HASHTABLE_SIZE(wrap_table.table_bits); i++) {
              hash_entry_t *he, *next_he;
              for (he = wrap_table.table[i]; he != NULL; he = next_he) {
-@@ -2297,6 +2322,7 @@
+@@ -2304,6 +2331,7 @@ drwrap_after_callee_func(void *drcontext, per_thread_t *pt, dr_mcontext_t *mc, i
                  }
              }
          }
 +        dr_rwlock_write_unlock(wrap_table_rwlock);
          do_flush = true;
          disabled_count = 0;
-         if (TEST(DRWRAP_NO_FRILLS, global_flags))
-@@ -2330,6 +2356,7 @@
+         if (TESTANY(DRWRAP_NO_FRILLS, global_flags))
+@@ -2337,6 +2365,7 @@ drwrap_after_callee_func(void *drcontext, per_thread_t *pt, dr_mcontext_t *mc, i
          }
      } /* else, hopefully our unwind detection heuristics will */
  
@@ -1620,16 +1642,16 @@
      if (wrapcxt.is_redirect_requested) {
          NOTIFY(2, "%s: redirecting to " PFX "; stack at " PFX "\n", __FUNCTION__, mc->pc,
                 mc->xsp);
-@@ -2452,7 +2479,7 @@
+@@ -2459,7 +2488,7 @@ drwrap_event_bb_insert_where(void *drcontext, void *tag, instrlist_t *bb, instr_
           * callee. By doing both we minimize flushes from the return point having already
           * been reached before the callee hook can mark it.
           */
 -        dr_recurlock_lock(wrap_lock);
 +        dr_rwlock_read_lock(wrap_table_rwlock);
-         wrap = hashtable_lookup(&wrap_table, (void *)pc);
+         wrap = drhashtable_lookup(&wrap_table, (void *)pc);
          if (wrap != NULL) {
-             void *arg1 = TEST(DRWRAP_NO_FRILLS, global_flags) ? (void *)wrap : (void *)pc;
-@@ -2474,7 +2501,7 @@
+             void *arg1 =
+@@ -2482,7 +2511,7 @@ drwrap_event_bb_insert_where(void *drcontext, void *tag, instrlist_t *bb, instr_
                  opnd_create_reg(DR_REG_XSP) _IF_AARCHXX_OR_RISCV64(
                      opnd_create_reg(IF_AARCHXX_ELSE(DR_REG_LR, DR_REG_RA))));
          }
@@ -1638,21 +1660,21 @@
      }
  
      if (post_call_lookup_for_instru(instr_get_app_pc(inst) /*normalized*/)) {
-@@ -2501,11 +2528,11 @@
+@@ -2509,11 +2538,11 @@ drwrap_event_bb_insert_where(void *drcontext, void *tag, instrlist_t *bb, instr_
      if (instr_is_call(inst) && instr_is_app(inst) && opnd_is_pc(instr_get_target(inst))) {
          app_pc target = dr_app_pc_as_jump_target(instr_get_isa_mode(inst),
                                                   opnd_get_pc(instr_get_target(inst)));
 -        dr_recurlock_lock(wrap_lock);
 +        dr_rwlock_read_lock(wrap_table_rwlock);
-         wrap = hashtable_lookup(&wrap_table, (void *)target);
+         wrap = drhashtable_lookup(&wrap_table, (void *)target);
          bool add_post = wrap != NULL && wrap->post_cb != NULL &&
-             !TEST(DRWRAP_REPLACE_RETADDR, wrap->flags);
+             !TESTANY(DRWRAP_REPLACE_RETADDR, wrap->flags);
 -        dr_recurlock_unlock(wrap_lock);
 +        dr_rwlock_read_unlock(wrap_table_rwlock);
          if (add_post) {
              /* Add the pc-as-load-target (so *not* "pc"). */
              dr_rwlock_write_lock(post_call_rwlock);
-@@ -2629,6 +2656,7 @@
+@@ -2637,6 +2666,7 @@ drwrap_wrap_ex(app_pc func,
                 uint flags)
  {
      wrap_entry_t *wrap_cur, *wrap_new;
@@ -1660,15 +1682,15 @@
  
      /* allow one side to be NULL (i#562) */
      if (func == NULL || (pre_func_cb == NULL && post_func_cb == NULL))
-@@ -2654,6 +2682,7 @@
+@@ -2662,6 +2692,7 @@ drwrap_wrap_ex(app_pc func,
          wrap_new->callconv = DRWRAP_CALLCONV_DEFAULT;
  
      dr_recurlock_lock(wrap_lock);
 +    dr_rwlock_write_lock(wrap_table_rwlock);
-     wrap_cur = hashtable_lookup(&wrap_table, (void *)func);
+     wrap_cur = drhashtable_lookup(&wrap_table, (void *)func);
      if (wrap_cur != NULL) {
          /* we add in reverse order (documented in interface) */
-@@ -2669,12 +2698,14 @@
+@@ -2677,12 +2708,14 @@ drwrap_wrap_ex(app_pc func,
                      e->user_data = user_data;
                      e->flags = flags;
                      dr_global_free(wrap_new, sizeof(*wrap_new));
@@ -1676,21 +1698,21 @@
                      dr_recurlock_unlock(wrap_lock);
                      return true;
                  } /* else continue */
-             } else if (TEST(DRWRAP_NO_FRILLS, global_flags) && e->enabled) {
+             } else if (TESTANY(DRWRAP_NO_FRILLS, global_flags) && e->enabled) {
                  /* more than one wrap of same address is not allowed */
                  dr_global_free(wrap_new, sizeof(*wrap_new));
 +                dr_rwlock_write_unlock(wrap_table_rwlock);
                  dr_recurlock_unlock(wrap_lock);
                  return false;
              }
-@@ -2686,18 +2717,27 @@
+@@ -2694,18 +2727,27 @@ drwrap_wrap_ex(app_pc func,
          }
          wrap_new->next = wrap_cur;
-         hashtable_add_replace(&wrap_table, (void *)func, (void *)wrap_new);
+         drhashtable_add_replace(&wrap_table, (void *)func, (void *)wrap_new);
 +        dr_rwlock_write_unlock(wrap_table_rwlock);
      } else {
          wrap_new->next = NULL;
-         hashtable_add(&wrap_table, (void *)func, (void *)wrap_new);
+         drhashtable_add(&wrap_table, (void *)func, (void *)wrap_new);
 +        dr_rwlock_write_unlock(wrap_table_rwlock);
          /* XXX: we're assuming void* tag == pc */
 -        if (dr_fragment_exists_at(dr_get_current_drcontext(), func)) {
@@ -1719,7 +1741,7 @@
  
 --- a/libutil/CMakeLists.txt
 +++ b/libutil/CMakeLists.txt
-@@ -153,7 +153,7 @@
+@@ -152,7 +152,7 @@ add_gen_events_deps(drconfiglib)
  
  if (WIN32)
    set_target_properties(drconfiglib PROPERTIES
@@ -1728,35 +1750,9 @@
    # drinject.exe needs a copy in the bin dir (i#1737 would eliminate this)
    add_custom_command(TARGET drconfiglib POST_BUILD COMMAND ${CMAKE_COMMAND}
      ARGS -E copy "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/drconfiglib.dll"
---- a/libutil/dr_config.c
-+++ b/libutil/dr_config.c
-@@ -964,18 +964,18 @@
-         client_opt_t *client_opts = opt_info->client_opts[i];
-         /* i#1542: pick a delimiter that avoids conflicts w/ the client strings */
-         char delim = '\"';
--        if (strchr(client_opts->path, delim) || strchr(client_opts->opts, delim)) {
-+        if (_tcschr(client_opts->path, delim) || _tcschr(client_opts->opts, delim)) {
-             delim = '\'';
--            if (strchr(client_opts->path, delim) || strchr(client_opts->opts, delim)) {
-+            if (_tcschr(client_opts->path, delim) || _tcschr(client_opts->opts, delim)) {
-                 delim = '`';
--                if (strchr(client_opts->path, delim) ||
--                    strchr(client_opts->opts, delim)) {
-+                if (_tcschr(client_opts->path, delim) ||
-+                    _tcschr(client_opts->opts, delim)) {
-                     return DR_CONFIG_OPTIONS_INVALID;
-                 }
-             }
-         }
-         /* no ; allowed */
--        if (strchr(client_opts->path, ';') || strchr(client_opts->opts, ';'))
-+        if (_tcschr(client_opts->path, ';') || _tcschr(client_opts->opts, ';'))
-             return DR_CONFIG_OPTIONS_INVALID;
-         len = _sntprintf(
-             wbuf + sofar, bufsz - sofar,
 --- a/make/DynamoRIOConfig.cmake.in
 +++ b/make/DynamoRIOConfig.cmake.in
-@@ -847,7 +847,7 @@
+@@ -853,6 +853,6 @@ function (_DR_set_compile_flags target is_client extra_flags static_DR)
        _DR_get_static_libc_list(static_libc)
        target_link_libraries(${target} ${static_libc})
      else ()
@@ -1764,4 +1760,3 @@
 +      set(tgt_link_flags "${tgt_link_flags} /nodefaultlib /noentry /incremental:no /ignore:4281")
      endif ()
    endif (UNIX)
- 
