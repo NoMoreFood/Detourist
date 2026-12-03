@@ -101,6 +101,46 @@ def snapshots(collector_path, target):
                 count = 100500
                 insert = ('INSERT INTO calls(target,id,tid,api,started,ended,parent,depth,caller,result,error,'
                     f'flags,arguments) VALUES(1,?,1,{api["id"]},?,?,0,0,0,?,0,0,zeroblob(40))')
+
+                # An overlapped submission can return before its completion, with or without other new calls.
+                writer.execute('UPDATE session SET frequency=10000000')
+                writer.execute(insert, (1, 10, None, None))
+                writer.commit()
+                running, _ = collector.view(str(database))
+                waiting, _ = collector.view(str(database), filter='error:997')
+
+                # A missing return must not mask an independent highlight or preserve a rejected rule.
+                collector.call('mark', view=running['view'], filters=['result:0', 'id:1'])
+                assert collector.rows(running)[0]['marks'] == 2
+                collector.call('mark', view=running['view'], filters=['tid:x'], expected=False)
+                assert collector.rows(running)[0]['marks'] == 0
+
+                writer.execute('UPDATE calls SET ended=12,result=0,error=997,flags=8 WHERE id=1')
+                writer.commit()
+                running.update(collector.call('view', view=running['view'], extend=False))
+                assert collector.rows(running)[0]['state'] == 'Async pending', running
+                writer.execute(insert, (2, 20, 22, 1))
+                writer.commit()
+                waiting.update(collector.call('view', view=waiting['view']))
+                assert [row['id'] for row in collector.rows(waiting)] == [1], waiting
+                writer.execute('UPDATE calls SET flags=1<<18 WHERE id=1')
+                writer.commit()
+                waiting.update(collector.call('view', view=waiting['view']))
+                assert [row['state'] for row in collector.rows(waiting)] == ['Completed'], waiting
+                collector.call('release', view=running['view'])
+                collector.call('release', view=waiting['view'])
+
+                # A 10 MHz trace has ten ticks per microsecond. Strict limits exclude exact decimal matches.
+                writer.execute('UPDATE calls SET ended=started+41 WHERE id=2')
+                writer.execute('UPDATE calls SET adjusted_duration=ended-started')
+                writer.commit()
+                for term, expected in [('duration<0.25us adjusted<0.25us', [1]),
+                                       ('duration<0.0041ms', [1]), ('adjusted>0.0000002s', [2])]:
+                    state, rows = collector.view(str(database), filter=term)
+                    assert [row['id'] for row in rows] == expected, (term, rows)
+                    collector.call('release', view=state['view'])
+                writer.execute('DELETE FROM calls')
+
                 writer.executemany(insert, ((number, number * 10, None if number % 256 == 0 else number * 10 + 2, 0)
                     for number in range(1, count + 1)))
                 writer.execute('UPDATE calls SET flags=1 WHERE id=256')
@@ -230,6 +270,23 @@ def snapshots(collector_path, target):
                     index=0, limit=10)['calls'] == slowest_rows
                 frozen.update(collector.call('view', view=frozen['view'], extend=True))
                 assert frozen['count'] == count + 3
+
+                # A late entry extends the summary in one slice. Its return must replace the pending contribution.
+                summary = collector.call('summary', view=frozen['view'], budget=1000)
+                assert summary['complete']
+                writer.execute(insert, (count + 4, 3, None, 0))
+                writer.commit()
+                frozen.update(collector.call('view', view=frozen['view']))
+                pending = collector.call('summary', view=frozen['view'], budget=0)
+                assert pending['complete'] and sum(item['calls'] for item in pending['items']) == count + 4
+                assert sum(item['returned'] for item in pending['items']) == count + 3
+                writer.execute('UPDATE calls SET ended=13,flags=1 WHERE id=?', (count + 4,))
+                writer.commit()
+                frozen.update(collector.call('view', view=frozen['view']))
+                returned = collector.call('summary', view=frozen['view'], budget=1000)
+                fresh = collector.call('summary', view=frozen['view'], restart=True, budget=1000)
+                assert returned['complete'] and fresh['complete'] and returned['items'] == fresh['items']
+                assert sum(item['returned'] for item in returned['items']) == count + 4
 
                 # Text filters search bounded binary payloads in either encoding, including overlapping prefixes.
                 payloads = [(1, b'\0MiXeD\0', None), (2, None, 'mIxEd'.encode('utf-16le')),

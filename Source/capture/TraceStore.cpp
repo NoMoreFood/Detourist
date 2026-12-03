@@ -20,7 +20,6 @@ constexpr size_t MaxCachedEntryBytes = 8 * 1024 * 1024;
 constexpr size_t MaxCachedEntries = 4096;
 constexpr size_t MaxPendingTransactionOps = 16384;
 constexpr size_t MaxReusableEntryBytes = 256 * 1024;
-constexpr uint32_t MaxPageQueryLimit = 1000;
 constexpr uint32_t AsyncLeaveClearMask = Failed | AsyncPending | AsyncCompleted | AsyncCancelled;
 constexpr uint32_t AsyncLeaveKeepMask = Failed | AsyncCompleted | AsyncCancelled;
 
@@ -53,7 +52,7 @@ bool TraceStore::NextBuffer(std::string_view& remaining, SnapshotBuffer& buffer)
     memcpy(&header, remaining.data(), sizeof(header));
     if (header.capturedBytes > remaining.size() - sizeof(header)) return false;
     auto data = remaining.substr(sizeof(header), header.capturedBytes);
-    buffer = {remaining.substr(0, sizeof(header)), data, HashSnapshotBytes(data)};
+    buffer = {remaining.substr(0, sizeof(header)), data};
     remaining.remove_prefix(sizeof(header) + header.capturedBytes);
     return true;
 }
@@ -102,14 +101,19 @@ void TraceStore::PackReturn(sqlite3_context* context, int, sqlite3_value** value
         buffers.clear();
         ranges.clear();
 
-        // Hash and size narrow candidate matches before comparing full byte slices.
+        // A return value needs room for its own header. Only hash when several entry buffers could match.
         SnapshotBuffer buffer{};
         for (auto remaining = input; !remaining.empty();)
         {
             if (!NextBuffer(remaining, buffer)) return;
-            buffers.push_back(buffer);
+            if (sizeof(Value) + buffer.data.size() <= output.size()) buffers.push_back(buffer);
         }
-        std::ranges::sort(buffers, {}, &SnapshotBuffer::Key);
+        if (buffers.empty()) return;
+        if (buffers.size() > 1)
+        {
+            for (auto& candidate : buffers) candidate.hash = HashSnapshotBytes(candidate.data);
+            std::ranges::sort(buffers, {}, &SnapshotBuffer::Key);
+        }
 
         // Positive offsets refer to entry bytes. Keep literal return ranges in their original order.
         auto literal = after;
@@ -124,6 +128,7 @@ void TraceStore::PackReturn(sqlite3_context* context, int, sqlite3_value** value
         for (auto remaining = output; !remaining.empty();)
         {
             if (!NextBuffer(remaining, buffer)) return;
+            if (buffers.size() > 1) buffer.hash = HashSnapshotBytes(buffer.data);
             auto found = std::ranges::lower_bound(buffers, buffer.Key(), {}, &SnapshotBuffer::Key);
             if (found == buffers.end() || found->hash != buffer.hash || found->data != buffer.data)
             {
@@ -163,6 +168,41 @@ void TraceStore::PackReturn(sqlite3_context* context, int, sqlite3_value** value
     catch (const std::bad_alloc&) { sqlite3_result_error_nomem(context); }
     catch (const std::length_error&) { sqlite3_result_error_toobig(context); }
 }
+
+// Release borrowed record data before the caller recycles its storage.
+static void WriteBlob(Statement& statement, int index, std::span<const std::byte> data)
+{
+    auto database = sqlite3_db_handle(statement.value);
+    SqlCheck(sqlite3_bind_blob64(statement.value, index, data.data(), data.size(), SQLITE_STATIC), database);
+    auto result = sqlite3_step(statement.value);
+    sqlite3_reset(statement.value);
+    sqlite3_clear_bindings(statement.value);
+    SqlCheck(result, database);
+}
+
+// Compile the completion queries only for traces that observe asynchronous I/O.
+struct TraceStore::CompletionStatements
+{
+    explicit CompletionStatements(sqlite3* database)
+        : insert(database, "INSERT INTO async_completions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)"),
+          update(database, "UPDATE call_records SET flags=(flags & ?1)|?2,"
+              "output=CASE WHEN length(?5)>0 THEN "
+              "pack_return((SELECT entry FROM call_inputs WHERE rowid=call_records.rowid),?5) ELSE ?5 END,"
+              "output_length=length(?5) WHERE target=?3 AND id=?4") {}
+    Statement insert, update;
+};
+
+struct TraceStore::ModuleStatements
+{
+    explicit ModuleStatements(sqlite3* database)
+        : snapshot(database, "INSERT INTO modules SELECT ?1,?2,?3,?4,?5,?6,?7 "
+              "WHERE NOT EXISTS(SELECT 1 FROM modules WHERE target=?1 AND base=?2)"),
+          change(database, "INSERT OR REPLACE INTO modules VALUES(?,?,?,?,?,?,?)"),
+          initial(database, "INSERT OR REPLACE INTO modules SELECT ?1,?2,?3,?4,0,1,?6 "
+              "WHERE NOT EXISTS(SELECT 1 FROM modules "
+              "WHERE target=?1 AND base=?2 AND epoch>0 AND epoch<?5 AND loaded=1)") {}
+    Statement snapshot, change, initial;
+};
 
 TraceStore::TraceStore(const std::wstring& path)
 {
@@ -230,6 +270,9 @@ TraceStore::TraceStore(const std::wstring& path)
             "CREATE TABLE modules(target INTEGER, base INTEGER, size INTEGER, path TEXT, epoch INTEGER, loaded INTEGER,"
             " identity BLOB,"
             " PRIMARY KEY(target,base,epoch)) WITHOUT ROWID;"
+
+            // Live views count loader events without scanning the paths and image identities.
+            "CREATE INDEX modules_epoch ON modules(epoch);"
             "CREATE TABLE diagnostics(target INTEGER, timestamp INTEGER, message TEXT);";
         Execute(schema.c_str());
 
@@ -301,7 +344,7 @@ TraceStore::TraceStore(const std::wstring& path)
             sqlite3_bind_int(api.value, 5, definition.argumentCount);
             sqlite3_bind_int(api.value, 6, static_cast<int>(ClassifyApi(definition.module, definition.name)));
             api.Exec();
-            sqlite3_reset(api.value);
+            api.Reset();
         }
         Execute("COMMIT");
         SqlCheck(sqlite3_prepare_v2(database_, "INSERT INTO input_blocks(id,data) VALUES(?,?)",
@@ -356,14 +399,7 @@ TraceStore::TraceStore(const std::wstring& path)
     }
     catch (...)
     {
-        sqlite3_close(checkpointDatabase_);
-        sqlite3_finalize(insertBlock_);
-        sqlite3_finalize(insertApi_);
-        sqlite3_finalize(insertThread_);
-        sqlite3_finalize(updateTotals_);
-        sqlite3_finalize(enter_);
-        sqlite3_finalize(leave_);
-        sqlite3_close(database_);
+        Close();
         throw;
     }
 }
@@ -371,7 +407,14 @@ TraceStore::TraceStore(const std::wstring& path)
 TraceStore::~TraceStore()
 {
     if (checkpoint_.valid()) checkpoint_.wait();
+    Close();
+}
+
+void TraceStore::Close()
+{
     sqlite3_close(checkpointDatabase_);
+    completions_.reset();
+    modules_.reset();
     sqlite3_finalize(insertBlock_);
     sqlite3_finalize(insertApi_);
     sqlite3_finalize(insertThread_);
@@ -385,6 +428,13 @@ void TraceStore::Execute(const char* sql)
 {
     SqlCheck(sqlite3_exec(database_, sql, nullptr, nullptr, nullptr), database_);
 }
+
+void TraceStore::ExecuteAndReset(sqlite3_stmt* statement)
+{
+    SqlCheck(sqlite3_step(statement), database_);
+    SqlCheck(sqlite3_reset(statement), database_);
+}
+
 void TraceStore::Begin()
 {
     if (!pending_) Execute("BEGIN IMMEDIATE");
@@ -430,8 +480,7 @@ void TraceStore::Flush()
     {
         FlushInputBlocks();
         SqlCheck(sqlite3_bind_int64(updateTotals_, 1, static_cast<sqlite3_int64>(count_)), database_);
-        SqlCheck(sqlite3_step(updateTotals_), database_);
-        SqlCheck(sqlite3_reset(updateTotals_), database_);
+        ExecuteAndReset(updateTotals_);
         Execute("COMMIT");
         pending_ = 0;
     }
@@ -496,23 +545,19 @@ void TraceStore::AddModule(int64_t target, uint64_t base, uint64_t size, const s
     uint64_t epoch, bool loaded, const ModuleIdentity& identity)
 {
     Begin();
+    if (!modules_) modules_ = std::make_unique<ModuleStatements>(database_);
+    auto image = Utf8(path);
+    auto data = std::as_bytes(std::span(&identity, 1));
 
     // An unload supplies the initial identity when an image disappeared before the first controller snapshot.
     if (!loaded && epoch)
     {
-        Statement initial(database_, "INSERT OR REPLACE INTO modules SELECT ?1,?2,?3,?4,0,1,?6 "
-            "WHERE NOT EXISTS(SELECT 1 FROM modules "
-            "WHERE target=?1 AND base=?2 AND epoch>0 AND epoch<?5 AND loaded=1)");
-        initial.Bind(target, base, size, Utf8(path), epoch);
-        sqlite3_bind_blob(initial.value, 6, &identity, sizeof(identity), SQLITE_STATIC);
-        initial.Exec();
+        modules_->initial.Bind(target, base, size, image, epoch);
+        WriteBlob(modules_->initial, 6, data);
     }
-    Statement statement(database_, epoch ? "INSERT OR REPLACE INTO modules VALUES(?,?,?,?,?,?,?)" :
-        "INSERT INTO modules SELECT ?1,?2,?3,?4,?5,?6,?7 "
-        "WHERE NOT EXISTS(SELECT 1 FROM modules WHERE target=?1 AND base=?2)");
-    statement.Bind(target, base, size, Utf8(path), epoch, loaded);
-    sqlite3_bind_blob(statement.value, 7, &identity, sizeof(identity), SQLITE_STATIC);
-    statement.Exec();
+    auto& statement = epoch ? modules_->change : modules_->snapshot;
+    statement.Bind(target, base, size, image, epoch, loaded);
+    WriteBlob(statement, 7, data);
 }
 
 void TraceStore::AddCoverage(int64_t target, uint32_t installed, uint32_t available,
@@ -553,7 +598,7 @@ void TraceStore::Add(int64_t target, const RecordView& record)
     const auto& event = record.event;
     if (event.kind == EventKind::AsyncCompletion)
     {
-        const auto bytes = event.arguments[6] * sizeof(AsyncIoBufferSnapshot);
+        const auto bytes = static_cast<size_t>(event.arguments[6]) * sizeof(AsyncIoBufferSnapshot);
         if (event.arguments[6] > MaximumArguments || bytes > record.payload.size() ||
             !IsValidAsyncIoDomain(event.arguments[4]) || !IsValidAsyncIoSource(event.arguments[5]) ||
             !(event.flags & AsyncCompleted)) throw std::runtime_error("Invalid asynchronous completion record.");
@@ -565,24 +610,18 @@ void TraceStore::Add(int64_t target, const RecordView& record)
             RecycleEntry(found);
         }
         Begin();
-        Statement completion(database_, "INSERT INTO async_completions VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)");
+        if (!completions_) completions_ = std::make_unique<CompletionStatements>(database_);
+
+        auto& completion = completions_->insert;
         completion.Bind(target, event.callId, event.timestamp, event.arguments[0], event.arguments[1], event.threadId,
             event.arguments[2], event.arguments[3], event.arguments[4], event.arguments[5], event.arguments[7],
             event.arguments[8]);
-        sqlite3_bind_blob64(completion.value, 13, record.payload.data(), bytes, SQLITE_STATIC);
-        completion.Exec();
+        WriteBlob(completion, 13, record.payload.first(bytes));
         if (record.payload.size() > bytes) FlushInputBlocks();
-        Statement update(database_, "UPDATE call_records SET flags=(flags & ?1)|?2,"
-            "output=CASE WHEN length(?3)>0 THEN "
-            "pack_return((SELECT entry FROM call_inputs WHERE rowid=call_records.rowid),?3) ELSE ?3 END,"
-            "output_length=length(?3) WHERE target=?4 AND id=?5");
-        update.Bind(~static_cast<int64_t>(Failed | AsyncPending | AsyncCancelled));
-        sqlite3_bind_int(update.value, 2, event.flags & (AsyncCompleted | AsyncCancelled | Failed));
-        sqlite3_bind_blob64(
-            update.value, 3, record.payload.data() + bytes, record.payload.size() - bytes, SQLITE_STATIC);
-        sqlite3_bind_int64(update.value, 4, target);
-        sqlite3_bind_int64(update.value, 5, event.callId);
-        update.Exec();
+        auto& update = completions_->update;
+        update.Bind(~static_cast<int64_t>(Failed | AsyncPending | AsyncCancelled),
+            event.flags & (AsyncCompleted | AsyncCancelled | Failed), target, event.callId);
+        WriteBlob(update, 5, record.payload.subspan(bytes));
         if (sqlite3_changes(database_) != 1) throw std::runtime_error("Asynchronous submission was not found.");
         return;
     }
@@ -650,8 +689,7 @@ void TraceStore::Add(int64_t target, const RecordView& record)
         sqlite3_bind_text(insertApi_, 5, parameters.c_str(), static_cast<int>(parameters.size()), SQLITE_STATIC);
         sqlite3_bind_int(insertApi_, 6, static_cast<int>(std::min(metadata.argumentCount, MaximumArguments)));
         sqlite3_bind_int(insertApi_, 7, static_cast<int>(metadata.category));
-        SqlCheck(sqlite3_step(insertApi_), database_);
-        SqlCheck(sqlite3_reset(insertApi_), database_);
+        ExecuteAndReset(insertApi_);
         if (metadata.layout[0])
         {
             Statement layout(database_, "INSERT OR IGNORE INTO api_layouts VALUES(?,?,?)");
@@ -731,8 +769,7 @@ void TraceStore::Add(int64_t target, const RecordView& record)
         sqlite3_bind_int64(statement, 7, event.callId);
         if (event.flags & DurationMeasured) sqlite3_bind_int64(statement, 8, event.adjustedDuration);
         else sqlite3_bind_null(statement, 8);
-        SqlCheck(sqlite3_step(statement), database_);
-        SqlCheck(sqlite3_reset(statement), database_);
+        ExecuteAndReset(statement);
     }
     // Bound transaction size without forcing a commit for every queue batch.
     if (pending_ >= MaxPendingTransactionOps) Flush();
@@ -757,8 +794,7 @@ void TraceStore::FlushInputBlocks()
     if (blockPage_.empty()) return;
     SqlCheck(sqlite3_bind_int64(insertBlock_, 1, blockPageId_), database_);
     SqlCheck(sqlite3_bind_blob64(insertBlock_, 2, blockPage_.data(), blockPage_.size(), SQLITE_TRANSIENT), database_);
-    SqlCheck(sqlite3_step(insertBlock_), database_);
-    SqlCheck(sqlite3_reset(insertBlock_), database_);
+    ExecuteAndReset(insertBlock_);
     blockPage_.clear();
     ++blockPageId_;
 }
@@ -861,8 +897,7 @@ void TraceStore::WriteEntry(int64_t target, const RecordView& entry, const Recor
     {
         sqlite3_bind_int64(insertThread_, 1, target);
         sqlite3_bind_int64(insertThread_, 2, event.threadId);
-        SqlCheck(sqlite3_step(insertThread_), database_);
-        SqlCheck(sqlite3_reset(insertThread_), database_);
+        ExecuteAndReset(insertThread_);
         if (threads_.size() < 65536) threads_.insert(threadKey);
     }
     auto statement = enter_;
@@ -908,8 +943,7 @@ void TraceStore::WriteEntry(int64_t target, const RecordView& entry, const Recor
         sqlite3_bind_null(statement, 15);
         sqlite3_bind_null(statement, 17);
     }
-    SqlCheck(sqlite3_step(statement), database_);
-    SqlCheck(sqlite3_reset(statement), database_);
+    ExecuteAndReset(statement);
 }
 
 std::wstring ColumnText(sqlite3_stmt* statement, int column)
@@ -924,11 +958,11 @@ std::string ColumnUtf8(sqlite3_stmt* statement, int column)
     return value ? reinterpret_cast<const char*>(value) : "";
 }
 
-static auto OpenTraceReadOnly(const std::wstring& path)
+static SqliteConnection OpenTraceReadOnly(const std::wstring& path)
 {
     sqlite3* raw = nullptr;
     auto result = sqlite3_open_v2(Utf8(path).c_str(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr);
-    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> database(raw, sqlite3_close);
+    SqliteConnection database(raw, sqlite3_close);
     SqlCheck(result, raw);
     sqlite3_busy_timeout(raw, TraceReadBusyTimeoutMs);
     return database;
@@ -948,8 +982,7 @@ ApiDefinition TraceStore::ReadApi(const std::wstring& path, uint32_t processId, 
     Statement definition(raw, "SELECT a.module,a.name,a.parameters,a.argument_count FROM apis a "
         "JOIN targets t ON t.id=a.target WHERE t.pid=? AND a.id=? LIMIT 1");
     definition.Bind(processId, static_cast<uint32_t>(api));
-    auto status = sqlite3_step(definition.value);
-    if (status == SQLITE_ROW)
+    if (definition.Next())
     {
         for (int column = 0; column < 2; ++column)
         {
@@ -966,12 +999,11 @@ ApiDefinition TraceStore::ReadApi(const std::wstring& path, uint32_t processId, 
         metadata.argumentCount = static_cast<uint32_t>(std::clamp(sqlite3_column_int(definition.value, 3),
             0, static_cast<int>(MaximumArguments)));
     }
-    else SqlCheck(status, raw);
     return {api, metadata.module, metadata.name, metadata.parameters, metadata.argumentCount};
 }
 
 // Opens a capture for reading and loads its session clock after validating identity and format.
-sqlite3* OpenTrace(const std::wstring& path, TracePage& page)
+SqliteConnection OpenTrace(const std::wstring& path, TracePage& page)
 {
     auto database = OpenTraceReadOnly(path);
     auto raw = database.get();
@@ -992,7 +1024,7 @@ sqlite3* OpenTrace(const std::wstring& path, TracePage& page)
     page.startUtc = sqlite3_column_int64(session.value, 2);
     page.totalCalls = sqlite3_column_int64(session.value, 3);
     if (page.frequency <= 0) throw std::runtime_error("Invalid trace clock.");
-    return database.release();
+    return database;
 }
 
 void ReadTargets(sqlite3* raw, TracePage& page)
@@ -1076,7 +1108,6 @@ void ResolveCaller(const std::vector<ModuleRow>& modules, CallRow& call)
     call.callerModule.clear();
     call.callerOffset = 0;
     call.callerSymbol = {.state = "module_unavailable"};
-    call.stack.clear();
     if (auto module = CallerModule(modules, call.target, call.caller, call.moduleEpoch))
     {
         call.callerPath = module->path;
@@ -1084,8 +1115,12 @@ void ResolveCaller(const std::vector<ModuleRow>& modules, CallRow& call)
         call.callerOffset = call.caller - module->base;
         call.callerSymbol = ResolveSymbol(*module, call.caller);
     }
+}
 
+static void ResolveStack(const std::vector<ModuleRow>& modules, CallRow& call)
+{
     // Saved stack addresses use the same historical image identity as the call's immediate caller.
+    call.stack.clear();
     for (size_t position = 0; call.input.size() - position >= sizeof(Value);)
     {
         Value value;
@@ -1231,7 +1266,7 @@ CallRow ReadCall(sqlite3* raw, sqlite3_stmt* calls, bool payload)
 TracePage TraceStore::ReadPage(const std::wstring& path, const Query& query)
 {
     TracePage page;
-    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> database(OpenTrace(path, page), sqlite3_close);
+    auto database = OpenTrace(path, page);
     auto raw = database.get();
     SqlCheck(sqlite3_exec(raw, "BEGIN", nullptr, nullptr, nullptr), raw);
     const bool processIndexed = HasProcessIndex(raw);
@@ -1289,19 +1324,24 @@ TracePage TraceStore::ReadPage(const std::wstring& path, const Query& query)
     }
     pattern += '%';
     if (!query.api.empty()) sqlite3_bind_text(calls.value, 3, pattern.c_str(), -1, SQLITE_TRANSIENT);
-    sqlite3_bind_int(calls.value, 4, static_cast<int>(std::min(query.limit, MaxPageQueryLimit)));
+    sqlite3_bind_int(calls.value, 4, static_cast<int>(std::min(query.limit, Query::MaxLimit)));
     sqlite3_bind_int64(calls.value, 5, query.offset);
     while (calls.Next())
         page.calls.push_back(ReadCall(raw, calls.value, query.includePayload));
     if (query.callId)
     {
+        // List rows need the immediate caller. Only an inspected call displays the saved frames.
         auto modules = ReadModules(raw);
-        for (auto& call : page.calls) ResolveCaller(modules, call);
+        for (auto& call : page.calls)
+        {
+            ResolveCaller(modules, call);
+            ResolveStack(modules, call);
+        }
     }
     return page;
 }
 
-void DescribeValues(std::wostringstream& output, const std::vector<std::byte>& payload, uint32_t pointerSize)
+static void DescribeValues(std::wostringstream& output, const std::vector<std::byte>& payload, uint32_t pointerSize)
 {
     size_t position = 0;
     while (payload.size() - position >= sizeof(Value))

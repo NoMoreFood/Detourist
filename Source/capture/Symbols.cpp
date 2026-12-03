@@ -7,7 +7,7 @@
 
 namespace Detourist
 {
-bool LocalSymbolDirectory(const std::wstring& path)
+static bool LocalSymbolDirectory(const std::wstring& path)
 {
     if (path.size() < 3 || path[1] != L':' || (path[2] != L'\\' && path[2] != L'/') ||
         path.find_first_of(L"*?;") != std::wstring::npos) return false;
@@ -33,7 +33,7 @@ public:
             if (full.size() < 3 || full[1] != L':' || (full[2] != L'\\' && full[2] != L'/') ||
                 full.find_first_of(L"*?;") != std::wstring::npos)
                 throw std::runtime_error("Choose local symbol folders.");
-            if (std::find(paths.begin(), paths.end(), full) == paths.end()) paths.push_back(std::move(full));
+            if (!std::ranges::contains(paths, full)) paths.push_back(std::move(full));
         }
         std::lock_guard lock(mutex_);
         Clear();

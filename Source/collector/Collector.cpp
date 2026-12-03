@@ -28,8 +28,6 @@ std::shared_mutex CatalogAccess;
 
 constexpr size_t MaxOpenViews = 16;
 constexpr uint64_t DefaultRowsLimit = 128;
-constexpr uint64_t DefaultPageLimit = 200;
-constexpr uint64_t MaxPageLimit = 1000;
 constexpr uint64_t DefaultSliceBudgetMs = 20;
 constexpr uint64_t DefaultTimelineBudgetMs = 100;
 constexpr uint64_t MaxSliceBudgetMs = 1000;
@@ -611,7 +609,7 @@ Json Collector::View(const std::string& command, const Json& request)
         {
             auto calls = Json::array();
             for (const auto& call : view.Rows(Number(request, "index"),
-                static_cast<uint32_t>(Number(request, "limit", DefaultRowsLimit, MaxPageLimit)),
+                static_cast<uint32_t>(Number(request, "limit", DefaultRowsLimit, Query::MaxLimit)),
                 request.value("includeSummary", true)))
                 calls.push_back(Row(call, view.Trace(), true));
             return reply({{"calls", std::move(calls)}, {"count", view.Count()}});
@@ -664,17 +662,23 @@ Json Collector::View(const std::string& command, const Json& request)
             {"stale", view.Stale()}};
         if (request.value("includeMetadata", true))
         {
-            auto page = view.Metadata();
-            auto threads = Json::array();
-            for (const auto& thread : page.traceThreads)
-                threads.push_back({{"target", thread.target}, {"tid", thread.threadId}});
+            auto page = view.Metadata(Number(request, "knownThreads", UINT64_MAX));
+            if (page.traceThreads)
+            {
+                auto threads = Json::array();
+                for (const auto& thread : *page.traceThreads)
+                    threads.push_back({{"target", thread.target}, {"tid", thread.threadId}});
+                result["threads"] = std::move(threads);
+            }
             auto diagnostics = Json::array();
             for (const auto& diagnostic : page.diagnostics)
                 diagnostics.push_back({{"target", diagnostic.target}, {"message", diagnostic.message}});
-            result.update({{"targets", Targets(page)}, {"threads", std::move(threads)},
+            result["targets"] = Targets(page);
+            result["diagnostics"] = std::move(diagnostics);
+            result.update({
                 {"frequency", page.frequency}, {"startClock", page.startClock}, {"startUtc", page.startUtc},
-                {"totalCalls", page.totalCalls}, {"modules", page.modules.size()},
-                {"diagnostics", std::move(diagnostics)}, {"skippedChildren", page.skippedChildren}});
+                {"totalCalls", page.totalCalls}, {"modules", view.ModuleCount()},
+                {"skippedChildren", page.skippedChildren}});
         }
         return reply(std::move(result));
     }
@@ -929,7 +933,7 @@ Json Collector::Dispatch(const Json& request)
         query.category = ParseCategory(request);
         query.failuresOnly = request.value("failuresOnly", false);
         query.offset = static_cast<uint32_t>(Number(request, "offset", 0, MAXDWORD));
-        query.limit = static_cast<uint32_t>(Number(request, "limit", DefaultPageLimit, MaxPageLimit));
+        query.limit = static_cast<uint32_t>(Number(request, "limit", query.limit, Query::MaxLimit));
         query.newestTimestamp = static_cast<int64_t>(Number(request, "newestTimestamp", 0, INT64_MAX));
         query.newestTarget = static_cast<int64_t>(Number(request, "newestTarget", 0, INT64_MAX));
         query.newestCallId = Number(request, "newestCallId", 0, INT64_MAX);

@@ -7,6 +7,7 @@
 #include <chrono>
 #include <future>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -24,7 +25,7 @@ struct QueryWork
 {
     std::atomic<bool> cancelled = false;
     std::chrono::steady_clock::time_point deadline;
-    bool Interrupted() const { return cancelled || std::chrono::steady_clock::now() >= deadline; }
+    [[nodiscard]] bool Interrupted() const { return cancelled || std::chrono::steady_clock::now() >= deadline; }
     static thread_local QueryWork* current;
     static int Interrupt(void*) { return current && current->Interrupted(); }
 };
@@ -138,11 +139,8 @@ struct ModuleRow
     ModuleIdentity identity{};
 };
 
-struct ApiSummary
+struct ApiTotals
 {
-    std::string module;
-    std::string name;
-    ApiCategory category = ApiCategory::Unclassified;
     uint64_t calls = 0;
     uint64_t failed = 0;
     uint64_t returned = 0;
@@ -150,8 +148,16 @@ struct ApiSummary
     int64_t longest = 0;
 };
 
+struct ApiSummary : ApiTotals
+{
+    std::string module;
+    std::string name;
+    ApiCategory category = ApiCategory::Unclassified;
+};
+
 struct Query
 {
+    static constexpr uint32_t MaxLimit = 1000;
     int64_t target = 0;
     uint32_t thread = 0;
     std::string api;
@@ -176,8 +182,7 @@ struct TracePage
     std::vector<CallRow> calls;
     std::vector<TargetRow> targets;
     std::vector<uint32_t> threads;
-    std::vector<ThreadRow> traceThreads;
-    std::vector<ModuleRow> modules;
+    std::optional<std::vector<ThreadRow>> traceThreads;
     std::vector<TraceDiagnostic> diagnostics;
     int64_t frequency = 1;
     int64_t startClock = 0;
@@ -202,8 +207,8 @@ public:
     void Add(int64_t target, const RecordView& record);
     void Flush();
     void Finish();
-    bool HasDefinition(int64_t target, Api api) const;
-    bool HasUnfinishedCalls(int64_t target);
+    [[nodiscard]] bool HasDefinition(int64_t target, Api api) const;
+    [[nodiscard]] bool HasUnfinishedCalls(int64_t target);
     void Diagnostic(int64_t target, const std::wstring& message);
     uint64_t Count() const { return count_; }
     static TracePage ReadPage(const std::wstring& path, const Query& query);
@@ -229,12 +234,14 @@ private:
         uint64_t hash = 0;
         auto Key() const { return std::tuple{data.size(), hash, data, header}; }
     };
-    static bool NextBuffer(std::string_view& remaining, SnapshotBuffer& buffer);
+    [[nodiscard]] static bool NextBuffer(std::string_view& remaining, SnapshotBuffer& buffer);
     static void PackReturn(sqlite3_context* context, int count, sqlite3_value** values);
+    void Close();
     void Execute(const char* sql);
+    void ExecuteAndReset(sqlite3_stmt* statement);
     void Begin();
     void WriteEntry(int64_t target, const RecordView& entry, const RecordView* leaving = nullptr);
-    bool BindInputBlocks(std::span<const std::byte> input);
+    [[nodiscard]] bool BindInputBlocks(std::span<const std::byte> input);
     sqlite3_int64 InputBlockId(const std::byte* data);
     void FlushInputBlocks();
     sqlite3* database_ = nullptr;
@@ -247,6 +254,10 @@ private:
     sqlite3_stmt* insertApi_ = nullptr;
     sqlite3_stmt* insertThread_ = nullptr;
     sqlite3_stmt* updateTotals_ = nullptr;
+    struct CompletionStatements;
+    std::unique_ptr<CompletionStatements> completions_;
+    struct ModuleStatements;
+    std::unique_ptr<ModuleStatements> modules_;
     std::vector<SnapshotBuffer> packBuffers_;
     std::vector<std::pair<int, int>> packRanges_;
     std::string packedReturn_;
@@ -296,6 +307,8 @@ public:
             throw std::runtime_error(sqlite3_errmsg(db));
     }
     ~Statement() { sqlite3_finalize(value); }
+    Statement(const Statement&) = delete;
+    Statement& operator=(const Statement&) = delete;
 
     template<class... Args> void Bind(const Args&... args)
     {
@@ -309,6 +322,8 @@ public:
         if constexpr (sizeof...(Args) > 0) Bind(args...);
         SqlCheck(sqlite3_step(value), sqlite3_db_handle(value));
     }
+
+    void Reset() { SqlCheck(sqlite3_reset(value), sqlite3_db_handle(value)); }
 
     bool Next()
     {
@@ -326,15 +341,16 @@ private:
 };
 std::wstring ColumnText(sqlite3_stmt* statement, int column);
 std::string ColumnUtf8(sqlite3_stmt* statement, int column);
-sqlite3* OpenTrace(const std::wstring& path, TracePage& page);
+using SqliteConnection = std::unique_ptr<sqlite3, decltype(&sqlite3_close)>;
+SqliteConnection OpenTrace(const std::wstring& path, TracePage& page);
 void ReadTargets(sqlite3* raw, TracePage& page);
 std::vector<ModuleRow> ReadModules(sqlite3* raw);
 std::string_view FileName(std::string_view path);
 void ResolveCaller(const std::vector<ModuleRow>& modules, CallRow& call);
-bool ApplicationModule(const std::string& path);
+[[nodiscard]] bool ApplicationModule(const std::string& path);
 const ModuleRow* CallerModule(const std::vector<ModuleRow>& modules, int64_t target,
     uint64_t caller, uint64_t epoch);
-bool HasProcessIndex(sqlite3* raw);
+[[nodiscard]] bool HasProcessIndex(sqlite3* raw);
 std::string CallSelect(bool payload, bool summary, bool threadDelta, bool processIndexed = true,
     const std::string& marks = "0");
 CallRow ReadCall(sqlite3* raw, sqlite3_stmt* calls, bool payload);
@@ -356,7 +372,6 @@ class TraceView
 {
 public:
     TraceView(const std::wstring& path, const ViewQuery& query);
-    ~TraceView();
     TraceView(const TraceView&) = delete;
     TraceView& operator=(const TraceView&) = delete;
     struct Match
@@ -378,17 +393,18 @@ public:
     int64_t LocateTime(int64_t clock);
     Match Seek(int64_t target, uint64_t callId, bool forward);
     void Mark(const std::vector<std::string>& filters);
-    bool Summarize(uint32_t budgetMilliseconds, bool restart);
+    [[nodiscard]] bool Summarize(uint32_t budgetMilliseconds, bool restart);
     double SummaryProgress() const;
     std::vector<ApiSummary> Summary();
     Density Timeline(uint32_t buckets, uint32_t budgetMilliseconds);
-    TracePage Metadata();
+    TracePage Metadata(uint64_t knownThreads = UINT64_MAX);
     const TracePage& Trace() const { return page_; }
+    size_t ModuleCount() const { return modules_.size(); }
     uint64_t Count() const { return count_; }
     uint64_t Scanned() const { return scanned_; }
     uint64_t ChangedFrom() const { return changedFrom_; }
-    bool Complete() const { return complete_; }
-    bool Stale() const { return stale_; }
+    [[nodiscard]] bool Complete() const { return complete_; }
+    [[nodiscard]] bool Stale() const { return stale_; }
     uint64_t Revision() const { return revision_; }
     static constexpr uint32_t Stride = 256;
     static constexpr size_t ExactLimit = 65536;
@@ -442,14 +458,6 @@ private:
         std::string residual;
         std::string where;
     };
-    struct Totals
-    {
-        uint64_t calls = 0;
-        uint64_t failed = 0;
-        uint64_t returned = 0;
-        int64_t total = 0;
-        int64_t longest = 0;
-    };
     static void MatchApi(sqlite3_context* context, int count, sqlite3_value** values);
     static void MatchText(sqlite3_context* context, int count, sqlite3_value** values);
     static void MatchArgument(sqlite3_context* context, int count, sqlite3_value** values);
@@ -458,10 +466,11 @@ private:
     static void SnapshotEnded(sqlite3_context* context, int count, sqlite3_value** values);
     static void SnapshotFlags(sqlite3_context* context, int count, sqlite3_value** values);
     Filter Compile(const ViewQuery& query, size_t slot);
+    [[nodiscard]] std::optional<int64_t> Scalar(const char* sql) const;
     void LoadApis();
     void LoadModules();
     uint64_t Rank(const Key& key);
-    bool Before(const Key& first, const Key& second) const;
+    [[nodiscard]] bool Before(const Key& first, const Key& second) const;
     std::string SnapshotResidual() const;
     std::string SnapshotWhere() const;
     std::string ScanSql(const std::string& range) const;
@@ -469,14 +478,15 @@ private:
     void BindKey(sqlite3_stmt* statement, int first, const Key& key) const;
     void Append(sqlite3_stmt* call);
     void Thin();
-    bool Scan(uint32_t budgetMilliseconds);
-    bool Extend(bool includeNew);
+    [[nodiscard]] bool Scan(uint32_t budgetMilliseconds);
+    [[nodiscard]] bool Extend(bool includeNew);
+    [[nodiscard]] bool SparseSummary() const;
     void Snapshot();
     const PendingCall* FindPending(int64_t row) const;
     void ApplyPending(CallRow& row) const;
     std::vector<CallRow> Fetch(const std::vector<int64_t>& identifiers, bool includeSummary);
     TracePage page_;
-    sqlite3* database_ = nullptr;
+    SqliteConnection database_;
     ViewOrder order_ = ViewOrder::Newest;
     uint32_t thread_ = 0;
     Filter filter_;
@@ -487,10 +497,11 @@ private:
     std::vector<std::vector<ModuleRow>> ranges_;
     size_t viewRanges_ = 0;
     int64_t apiCount_ = -1;
-    int64_t moduleCount_ = -1;
+    int64_t moduleRows_ = -1;
+    std::vector<ModuleRow> modules_;
     int64_t dataVersion_ = -1;
     bool moduleFilter_ = false;
-    std::unordered_map<uint64_t, Totals> totals_;
+    std::unordered_map<uint64_t, ApiTotals> totals_;
     std::vector<uint32_t> summaryOrder_;
     int64_t summaryRow_ = 0;
     int64_t summaryBound_ = 0;

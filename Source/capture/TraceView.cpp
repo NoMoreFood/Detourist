@@ -11,7 +11,7 @@
 namespace Detourist
 {
 // Lowercases ASCII so API and text patterns compare without locale rules.
-std::string Lower(std::string text)
+static std::string Lower(std::string text)
 {
     for (auto& character : text)
         if (character >= 'A' && character <= 'Z') character = static_cast<char>(character + 32);
@@ -19,7 +19,7 @@ std::string Lower(std::string text)
 }
 
 // Substring match unless the pattern is exact or uses '*' to span any run of characters.
-bool PatternMatch(std::string_view pattern, std::string_view text, bool exact)
+static bool PatternMatch(std::string_view pattern, std::string_view text, bool exact)
 {
     if (pattern.empty()) return true;
     if (exact) return pattern == text;
@@ -36,7 +36,7 @@ bool PatternMatch(std::string_view pattern, std::string_view text, bool exact)
     return position == pattern.size();
 }
 
-std::vector<std::string> SplitAlternatives(const std::string& text)
+static std::vector<std::string> SplitAlternatives(const std::string& text)
 {
     std::vector<std::string> parts(1);
     for (char character : text)
@@ -47,7 +47,7 @@ std::vector<std::string> SplitAlternatives(const std::string& text)
     return parts;
 }
 
-uint64_t FilterNumber(std::string_view text, const std::string& key)
+static uint64_t FilterNumber(std::string_view text, const std::string& key)
 {
     int base = 10;
     if (text.starts_with("0x") || text.starts_with("0X")) { text.remove_prefix(2); base = 16; }
@@ -58,7 +58,7 @@ uint64_t FilterNumber(std::string_view text, const std::string& key)
     return value;
 }
 
-bool ContainsFolded(const uint8_t* bytes, size_t size, const std::string& needle)
+static bool ContainsFolded(const uint8_t* bytes, size_t size, const std::string& needle)
 {
     if (needle.empty() || needle.size() > size) return false;
     auto fold = [](uint8_t value) { return value >= 'A' && value <= 'Z' ? static_cast<uint8_t>(value + 32) : value; };
@@ -149,6 +149,8 @@ struct ReadTransaction
     {
         if (database) SqlCheck(sqlite3_exec(database, "BEGIN", nullptr, nullptr, nullptr), database);
     }
+    ReadTransaction(const ReadTransaction&) = delete;
+    ReadTransaction& operator=(const ReadTransaction&) = delete;
     ~ReadTransaction()
     {
         if (database && !sqlite3_get_autocommit(database))
@@ -193,55 +195,33 @@ bool Longer(const std::pair<int64_t, int64_t>& first, const std::pair<int64_t, i
 
 TraceView::TraceView(const std::wstring& path, const ViewQuery& query) : database_(OpenTrace(path, page_))
 {
-    try
+    // Internal filter callbacks may only run in statements issued by this view.
+    auto registerFunction = [this](const char* name, int arguments, auto callback)
     {
-        // Internal filter callbacks may only run in statements issued by this view.
-        constexpr int functionFlags = SQLITE_UTF8 | SQLITE_DIRECTONLY;
-        SqlCheck(sqlite3_create_function(database_, "api_match", 3, functionFlags, this, MatchApi, nullptr, nullptr),
-            database_);
-        SqlCheck(sqlite3_create_function(database_, "has_text", 3, functionFlags, this, MatchText, nullptr, nullptr),
-            database_);
-        SqlCheck(sqlite3_create_function(database_, "has_argument", 2, functionFlags, this, MatchArgument, nullptr,
-            nullptr), database_);
-        SqlCheck(sqlite3_create_function(database_, "in_module", 4, functionFlags, this, MatchModule, nullptr, nullptr),
-            database_);
-        SqlCheck(sqlite3_create_function(database_, "snapshot_match", 2, functionFlags, this, SnapshotMatch, nullptr,
-            nullptr), database_);
-        SqlCheck(sqlite3_create_function(database_, "snapshot_ended", 2, functionFlags, this, SnapshotEnded, nullptr,
-            nullptr), database_);
-        SqlCheck(sqlite3_create_function(database_, "snapshot_flags", 2, functionFlags, this, SnapshotFlags, nullptr,
-            nullptr), database_);
+        SqlCheck(sqlite3_create_function(database_.get(), name, arguments, SQLITE_UTF8 | SQLITE_DIRECTONLY, this,
+            callback, nullptr, nullptr), database_.get());
+    };
+    registerFunction("api_match", 3, MatchApi);
+    registerFunction("has_text", 3, MatchText);
+    registerFunction("has_argument", 2, MatchArgument);
+    registerFunction("in_module", 4, MatchModule);
+    registerFunction("snapshot_match", 2, SnapshotMatch);
+    registerFunction("snapshot_ended", 2, SnapshotEnded);
+    registerFunction("snapshot_flags", 2, SnapshotFlags);
 
-        // Capture the initial bound and unfinished calls in a short transaction so indexing never holds the WAL.
-        ReadTransaction transaction(database_);
-        LoadModules();
-        order_ = query.order;
-        thread_ = query.thread;
-        filter_ = Compile(query, 0);
-        viewPatterns_ = textPatterns_.size();
-        viewRanges_ = ranges_.size();
+    // Capture the initial bound and unfinished calls in a short transaction so indexing never holds the WAL.
+    ReadTransaction transaction(database_.get());
+    LoadModules();
+    order_ = query.order;
+    thread_ = query.thread;
+    filter_ = Compile(query, 0);
+    viewPatterns_ = textPatterns_.size();
+    viewRanges_ = ranges_.size();
 
-        LoadApis();
-        {
-            Statement bound(database_, "SELECT max(rowid) FROM calls");
-            if (bound.Next()) bound_ = sqlite3_column_int64(bound.value, 0);
-        }
-        {
-            Statement version(database_, "PRAGMA data_version");
-            if (version.Next()) dataVersion_ = sqlite3_column_int64(version.value, 0);
-        }
-        Snapshot();
-    }
-    catch (...)
-    {
-        sqlite3_close(database_);
-        throw;
-    }
-}
-
-TraceView::~TraceView()
-{
-    sqlite3_close(database_);
+    LoadApis();
+    bound_ = Scalar("SELECT max(rowid) FROM calls").value_or(bound_);
+    dataVersion_ = Scalar("PRAGMA data_version").value_or(dataVersion_);
+    Snapshot();
 }
 
 bool TraceView::Before(const Key& first, const Key& second) const
@@ -288,7 +268,7 @@ TraceView::Filter TraceView::Compile(const ViewQuery& query, size_t slot)
     filter.returnDependent = query.failuresOnly;
     if (query.target)
     {
-        const bool indexedTarget = query.thread || HasProcessIndex(database_);
+        const bool indexedTarget = query.thread || HasProcessIndex(database_.get());
         filter.indexed += (indexedTarget ? " AND c.target=" : " AND +c.target=") + std::to_string(query.target);
     }
     if (query.thread) filter.indexed += " AND c.tid=" + std::to_string(query.thread);
@@ -317,7 +297,7 @@ TraceView::Filter TraceView::Compile(const ViewQuery& query, size_t slot)
         if (negated) term.erase(0, 1);
         auto split = term.find_first_of(":<>");
         auto key = split == std::string::npos ? std::string{} : Lower(term.substr(0, split));
-        bool keyed = std::find(std::begin(keys), std::end(keys), key) != std::end(keys) &&
+        bool keyed = std::ranges::contains(keys, key) &&
             term.compare(split, 2, "::") != 0;
         auto value = keyed ? term.substr(split + 1) : term;
         if (!keyed || key == "module" || key == "name")
@@ -373,11 +353,17 @@ TraceView::Filter TraceView::Compile(const ViewQuery& query, size_t slot)
             double amount = 0;
             auto parsed = std::from_chars(value.data(), value.data() + value.size(), amount);
             std::string_view unit(parsed.ptr, value.data() + value.size() - parsed.ptr);
-            double scale = unit.empty() || unit == "us" ? 1 : unit == "ms" ? 1000 : unit == "s" ? 1000000 : 0;
-            auto ticks = amount * scale * static_cast<double>(page_.frequency) / 1000000;
-            if (parsed.ec != std::errc{} || operation == ':' || !scale || amount < 0 ||
+            double units = unit.empty() || unit == "us" ? 1000000 : unit == "ms" ? 1000 : unit == "s" ? 1 : 0;
+            auto frequency = static_cast<double>(page_.frequency);
+            auto ticks = units ? std::round(amount * frequency / units) : 0;
+            if (parsed.ec != std::errc{} || operation == ':' || !units || amount < 0 ||
                 !std::isfinite(ticks) || ticks >= static_cast<double>(INT64_MAX))
                 throw std::runtime_error("Filter term '" + key + "' uses >N or <N with us, ms or s.");
+
+            // Compare the nearest tick in the supplied unit so an exact decimal boundary stays exclusive.
+            auto boundary = ticks * units / frequency;
+            if (operation == '<' && boundary < amount) ++ticks;
+            if (operation == '>' && boundary > amount) --ticks;
             clause = std::string(key == "adjusted" ? "c.adjusted_duration IS NOT NULL AND c.adjusted_duration" :
                 "c.ended IS NOT NULL AND c.ended-c.started") +
                 std::string(1, operation) +
@@ -411,7 +397,7 @@ TraceView::Filter TraceView::Compile(const ViewQuery& query, size_t slot)
             auto call = FilterNumber(std::string_view(value).substr(dot == std::string::npos ? 0 : dot + 1), key);
             auto owner = dot == std::string::npos ? query.target :
                 static_cast<int64_t>(FilterNumber(std::string_view(value).substr(0, dot), key));
-            Statement anchors(database_, "SELECT c.target,c.tid,c.started,c.ended,c.depth FROM targets t "
+            Statement anchors(database_.get(), "SELECT c.target,c.tid,c.started,c.ended,c.depth FROM targets t "
                 "JOIN calls c ON c.target=t.id AND c.id=?1 WHERE ?2=0 OR t.id=?2");
             anchors.Bind(call, owner);
             std::vector<std::pair<std::string, std::string>> spans;
@@ -451,7 +437,7 @@ TraceView::Filter TraceView::Compile(const ViewQuery& query, size_t slot)
             moduleFilter_ = true;
             auto alternatives = SplitAlternatives(Lower(value));
             std::vector<ModuleRow> ranges;
-            for (const auto& module : page_.modules)
+            for (const auto& module : modules_)
             {
                 auto path = Lower(module.path);
                 bool matched = false;
@@ -482,7 +468,7 @@ TraceView::Filter TraceView::Compile(const ViewQuery& query, size_t slot)
             {
                 // A thread owned by one process is read through the per-thread time index.
                 auto thread = FilterNumber(alternatives[0], key);
-                Statement owners(database_, "SELECT target FROM threads WHERE tid=?1 AND (?2=0 OR target=?2)");
+                Statement owners(database_.get(), "SELECT target FROM threads WHERE tid=?1 AND (?2=0 OR target=?2)");
                 owners.Bind(thread, query.target);
                 std::vector<int64_t> targets;
                 while (owners.Next())
@@ -510,7 +496,7 @@ TraceView::Filter TraceView::Compile(const ViewQuery& query, size_t slot)
             if (key == "pid")
             {
                 // Process identifiers resolve to targets once; the unary plus keeps the time-ordered index.
-                Statement processes(database_, ("SELECT id FROM targets WHERE pid IN (" + clause + ")").c_str());
+                Statement processes(database_.get(), ("SELECT id FROM targets WHERE pid IN (" + clause + ")").c_str());
                 clause = "0";
                 while (processes.Next())
                     clause += "," + std::to_string(sqlite3_column_int64(processes.value, 0));
@@ -527,6 +513,13 @@ TraceView::Filter TraceView::Compile(const ViewQuery& query, size_t slot)
     return filter;
 }
 
+std::optional<int64_t> TraceView::Scalar(const char* sql) const
+{
+    Statement statement(database_.get(), sql);
+    if (!statement.Next()) return std::nullopt;
+    return sqlite3_column_int64(statement.value, 0);
+}
+
 void TraceView::LoadApis()
 {
     std::vector<Filter*> filters;
@@ -534,9 +527,9 @@ void TraceView::LoadApis()
     for (auto& mark : marks_)
         if (!mark.apiTerms.empty() || mark.category >= 0) filters.push_back(&mark);
     if (filters.empty()) return;
-    Statement count(database_, "SELECT count(*) FROM apis");
-    if (!count.Next() || sqlite3_column_int64(count.value, 0) == apiCount_) return;
-    apiCount_ = sqlite3_column_int64(count.value, 0);
+    auto count = Scalar("SELECT count(*) FROM apis");
+    if (!count || *count == apiCount_) return;
+    apiCount_ = *count;
     auto matches = [](const Filter& filter, const std::string& module, const std::string& name, int category)
     {
         if (filter.category >= 0 && category != filter.category) return false;
@@ -559,7 +552,7 @@ void TraceView::LoadApis()
     for (auto scope : {"target=0", "target<>0"})
     {
         auto sql = "SELECT target,id,module,name,category FROM apis WHERE " + std::string(scope);
-        Statement apis(database_, sql.c_str());
+        Statement apis(database_.get(), sql.c_str());
         while (apis.Next())
         {
             auto target = static_cast<uint64_t>(sqlite3_column_int64(apis.value, 0));
@@ -581,21 +574,22 @@ void TraceView::LoadApis()
 void TraceView::LoadModules()
 {
     // Images load throughout a capture; a filter compiled against an earlier list is rebuilt by its owner.
-    Statement count(database_, "SELECT count(*) FROM modules");
-    if (!count.Next() || sqlite3_column_int64(count.value, 0) == moduleCount_) return;
-    if (moduleCount_ >= 0 && moduleFilter_) stale_ = true;
-    moduleCount_ = sqlite3_column_int64(count.value, 0);
-    page_.modules = ReadModules(database_);
+    auto count = Scalar("SELECT count(*) FROM modules");
+    if (!count || *count == moduleRows_) return;
+    if (moduleRows_ >= 0 && moduleFilter_) stale_ = true;
+    moduleRows_ = *count;
+    modules_ = ReadModules(database_.get());
 }
 
 void TraceView::Mark(const std::vector<std::string>& filters)
 {
     // Marks tag listed calls that match further filters without changing which calls are listed.
-    ReadTransaction transaction(database_);
+    ReadTransaction transaction(database_.get());
     ++revision_;
-    if (filters.size() > MarkLimit) throw std::runtime_error("Filter marks exceed the supported count.");
     marks_.clear();
     markSql_ = "0";
+    for (auto& call : pending_) call.marks = 0;
+    if (filters.size() > MarkLimit) throw std::runtime_error("Filter marks exceed the supported count.");
     textPatterns_.resize(viewPatterns_);
     ranges_.resize(viewRanges_);
     std::vector<Filter> marks;
@@ -607,22 +601,24 @@ void TraceView::Mark(const std::vector<std::string>& filters)
         query.filter = text;
         marks.push_back(Compile(query, marks.size() + 1));
         bool blank = text.find_first_not_of(" \t") == std::string::npos;
-        sql += (sql.empty() ? "(" : "|(") + (blank ? std::string("0") : "(1=1" + marks.back().where + ")<<" +
-            std::to_string(marks.size() - 1)) + ")";
+
+        // Missing returns evaluate to NULL, which must not erase independent matches in the bit mask.
+        sql += (sql.empty() ? "(" : "|(") + (blank ? std::string("0") :
+            "coalesce(1=1" + marks.back().where + ",0)<<" + std::to_string(marks.size() - 1)) + ")";
     }
     marks_ = std::move(marks);
     markSql_ = sql.empty() ? "0" : "(" + sql + ")";
     apiCount_ = -1;
     LoadApis();
-    if (!pending_.empty())
+    if (!pending_.empty() && !marks_.empty())
     {
-        Statement marked(database_, ("SELECT " + markSql_ + " FROM calls c WHERE c.rowid=?1").c_str());
+        Statement marked(database_.get(), ("SELECT " + markSql_ + " FROM calls c WHERE c.rowid=?1").c_str());
         for (auto& call : pending_)
         {
             marked.Bind(call.row);
             if (marked.Next())
                 call.marks = static_cast<uint32_t>(sqlite3_column_int(marked.value, 0));
-            SqlCheck(sqlite3_reset(marked.value), database_);
+            marked.Reset();
         }
     }
 }
@@ -688,23 +684,19 @@ bool TraceView::Advance(uint32_t budgetMilliseconds, bool extend)
     }
 
     // Open a short read transaction only while reconciling the view against new database commits.
-    ReadTransaction transaction(database_);
-    auto modules = moduleCount_;
+    ReadTransaction transaction(database_.get());
+    auto modules = moduleRows_;
     LoadModules();
 
     // An unchanged snapshot needs no pending-call reconciliation.
+    if (auto current = Scalar("PRAGMA data_version"))
     {
-        Statement version(database_, "PRAGMA data_version");
-        if (version.Next())
-        {
-            auto current = sqlite3_column_int64(version.value, 0);
-            if (current == dataVersion_ && (!extend || extended_) && modules == moduleCount_) return false;
-            dataVersion_ = current;
-        }
+        if (*current == dataVersion_ && (!extend || extended_) && modules == moduleRows_) return false;
+        dataVersion_ = *current;
     }
 
     // Module updates invalidate visible caller labels even when no calls entered or left the list.
-    bool moduleChanged = modules != moduleCount_;
+    bool moduleChanged = modules != moduleRows_;
     if (moduleChanged) changedFrom_ = 0;
     bool extended = Extend(extend);
     extended_ = extend;
@@ -716,13 +708,13 @@ bool TraceView::Advance(uint32_t budgetMilliseconds, bool extend)
 bool TraceView::Scan(uint32_t budgetMilliseconds)
 {
     // Yield between slices once the budget is spent so other requests and WAL checkpoints stay unblocked.
-    ReadTransaction transaction(database_);
+    ReadTransaction transaction(database_.get());
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budgetMilliseconds);
     std::string range;
     if (hasScanKey_ && order_ != ViewOrder::Slowest)
         range = order_ == ViewOrder::Oldest ? " AND (c.started,c.target,c.id)>(?2,?3,?4)" :
             " AND (c.started,c.target,c.id)<(?2,?3,?4)";
-    Statement scan(database_, ScanSql(range).c_str());
+    Statement scan(database_.get(), ScanSql(range).c_str());
     const bool matchAll = SnapshotResidual().empty();
     scan.Bind(bound_);
     if (order_ == ViewOrder::Slowest) sqlite3_bind_int64(scan.value, 2, scanRow_);
@@ -732,19 +724,20 @@ bool TraceView::Scan(uint32_t budgetMilliseconds)
         ++scanned_;
         if (order_ == ViewOrder::Slowest) scanRow_ = sqlite3_column_int64(scan.value, 0);
         bool matched = matchAll || sqlite3_column_int(scan.value, 3) != 0;
-        if (matched)
+        if (matched && order_ != ViewOrder::Slowest) Append(scan.value);
+        else if (matched)
         {
-            if (order_ != ViewOrder::Slowest) Append(scan.value);
-            else if (slowest_.size() < SlowestLimit)
+            const auto duration = sqlite3_column_int64(scan.value, 1);
+            if (slowest_.size() < SlowestLimit)
             {
-                slowest_.emplace_back(sqlite3_column_int64(scan.value, 1), scanRow_);
+                slowest_.emplace_back(duration, scanRow_);
                 if (slowest_.size() == SlowestLimit) std::make_heap(slowest_.begin(), slowest_.end(), Longer);
             }
-            else if (sqlite3_column_int64(scan.value, 1) > slowest_.front().first)
+            else if (duration > slowest_.front().first)
             {
                 // A bounded heap retains the longest calls, earliest first among equals, without a full sort.
                 std::pop_heap(slowest_.begin(), slowest_.end(), Longer);
-                slowest_.back() = {sqlite3_column_int64(scan.value, 1), scanRow_};
+                slowest_.back() = {duration, scanRow_};
                 std::push_heap(slowest_.begin(), slowest_.end(), Longer);
             }
         }
@@ -761,7 +754,7 @@ bool TraceView::Scan(uint32_t budgetMilliseconds)
     }
     if (order_ == ViewOrder::Slowest)
     {
-        std::sort(slowest_.begin(), slowest_.end(), Longer);
+        std::ranges::sort(slowest_, Longer);
         count_ = slowest_.size();
     }
     complete_ = true;
@@ -771,13 +764,13 @@ bool TraceView::Scan(uint32_t budgetMilliseconds)
 void TraceView::Snapshot()
 {
     // Later calls and returns are measured against the newest recorded call and every unfinished one.
-    Statement edge(database_, "SELECT started,target,id FROM calls WHERE rowid<=?1 "
+    Statement edge(database_.get(), "SELECT started,target,id FROM calls WHERE rowid<=?1 "
         "ORDER BY started DESC,target DESC,id DESC LIMIT 1");
     edge.Bind(bound_);
     hasEdge_ = edge.Next();
     if (hasEdge_) edge_ = ColumnKey(edge.value);
     pending_.clear();
-    Statement pending(database_, ("SELECT c.rowid,c.started,c.target,c.id,c.ended,c.adjusted_duration,"
+    Statement pending(database_.get(), ("SELECT c.rowid,c.started,c.target,c.id,c.ended,c.adjusted_duration,"
         "c.result,c.error,c.flags,(1=1" + filter_.where + ")," + markSql_ + " FROM calls c "
         "WHERE (c.ended IS NULL OR (c.flags & " + std::to_string(AsyncPending) +
         ")!=0) AND (c.flags & " + std::to_string(Continuation) + ")=0 AND +c.rowid<=?1").c_str());
@@ -796,8 +789,7 @@ void TraceView::Snapshot()
             static_cast<uint32_t>(sqlite3_column_int(pending.value, 10)),
             sqlite3_column_int(pending.value, 9) != 0});
     }
-    std::sort(pending_.begin(), pending_.end(),
-        [](const PendingCall& first, const PendingCall& second) { return first.row < second.row; });
+    std::ranges::sort(pending_, {}, &PendingCall::row);
 }
 
 void TraceView::ApplyPending(CallRow& row) const
@@ -816,12 +808,7 @@ bool TraceView::Extend(bool includeNew)
 {
     if (order_ == ViewOrder::Slowest || stale_) return false;
     LoadApis();
-    int64_t bound = bound_;
-    if (includeNew)
-    {
-        Statement latest(database_, "SELECT max(rowid) FROM calls");
-        if (latest.Next()) bound = sqlite3_column_int64(latest.value, 0);
-    }
+    auto bound = includeNew ? Scalar("SELECT max(rowid) FROM calls").value_or(bound_) : bound_;
 
     // A long gap is cheaper to index again than to merge call by call.
     constexpr int64_t MaxIncrementalExtendRows = 2000000;
@@ -831,34 +818,32 @@ bool TraceView::Extend(bool includeNew)
         return true;
     }
 
-    // Calls that return or terminate can enter or leave the view once their final state exists.
+    // A submission can return with I/O pending, or its completion can arrive before the return.
     std::vector<Change> changes;
-    bool returned = false;
+    bool pendingChanged = false;
     auto previous = std::move(pending_);
     if (!previous.empty())
     {
-        Statement check(database_, ("SELECT (c.ended IS NULL OR (c.flags & " + std::to_string(AsyncPending) +
-            ")!=0) AND (c.flags & " + std::to_string(Continuation) + ")=0,"
-            "(1=1" + filter_.where + ") FROM calls c WHERE c.rowid=?1").c_str());
-        std::erase_if(previous, [&](const PendingCall& call)
+        Statement check(database_.get(), ("SELECT c.ended,c.flags,(1=1" + filter_.where +
+            ") FROM calls c WHERE c.rowid=?1").c_str());
+        for (const auto& call : previous)
         {
             check.Bind(call.row);
-            bool finished = check.Next() && !sqlite3_column_int(check.value, 0);
-            if (finished)
+            if (check.Next() && ((sqlite3_column_type(check.value, 0) == SQLITE_NULL) != (call.duration < 0) ||
+                static_cast<uint32_t>(sqlite3_column_int(check.value, 1)) != call.flags))
             {
-                returned = true;
-                if ((sqlite3_column_int(check.value, 1) != 0) != call.matched)
+                pendingChanged = true;
+                if ((sqlite3_column_int(check.value, 2) != 0) != call.matched)
                     changes.push_back({call.key, call.row, call.matched ? -1 : 1});
             }
-            SqlCheck(sqlite3_reset(check.value), database_);
-            return finished;
-        });
+            check.Reset();
+        }
     }
 
     // Calls recorded after the snapshot can begin before its newest call; those shift later positions.
     if (bound > bound_ && hasEdge_)
     {
-        Statement late(database_, ("SELECT c.started,c.target,c.id,c.rowid FROM calls c NOT INDEXED "
+        Statement late(database_.get(), ("SELECT c.started,c.target,c.id,c.rowid FROM calls c NOT INDEXED "
             "WHERE c.rowid>?5 AND c.rowid<=?1 AND (c.started,c.target,c.id)<=(?2,?3,?4)" + filter_.where).c_str());
         late.Bind(bound);
         BindKey(late.value, 2, edge_);
@@ -866,12 +851,12 @@ bool TraceView::Extend(bool includeNew)
         while (late.Next())
             changes.push_back({ColumnKey(late.value), sqlite3_column_int64(late.value, 3), 1});
     }
-    if (changes.empty() && bound == bound_)
+    if (!pendingChanged && bound == bound_)
     {
         pending_ = std::move(previous);
-        return returned;
+        return false;
     }
-    std::sort(changes.begin(), changes.end(), [this](const Change& first, const Change& second)
+    std::ranges::sort(changes, [this](const Change& first, const Change& second)
     {
         return Before(first.key, second.key);
     });
@@ -924,7 +909,7 @@ bool TraceView::Extend(bool includeNew)
     // Calls beyond the previous newest call append in ascending order and lead in descending order.
     if (bound > bound_)
     {
-        Statement fresh(database_, ScanSql(hasEdge_ ? " AND (c.started,c.target,c.id)>(?2,?3,?4)" : "").c_str());
+        Statement fresh(database_.get(), ScanSql(hasEdge_ ? " AND (c.started,c.target,c.id)>(?2,?3,?4)" : "").c_str());
         fresh.Bind(bound);
         if (hasEdge_) BindKey(fresh.value, 2, edge_);
         std::vector<Checkpoint> leading;
@@ -952,10 +937,18 @@ bool TraceView::Extend(bool includeNew)
                 else ++index;
             }
         }
+
+        // Unfiltered totals follow database row order even when new calls sort before older ones.
+        bool appendSummary = !pendingChanged && filter_.where.empty() && summaryRevision_ == revision_ &&
+            summaryBound_ == bound_;
         bound_ = bound;
-        Snapshot();
+        if (appendSummary && !SparseSummary())
+        {
+            summaryBound_ = bound_;
+            ++summaryRevision_;
+        }
     }
-    else pending_ = std::move(previous);
+    Snapshot();
     return true;
 }
 
@@ -964,21 +957,21 @@ std::vector<CallRow> TraceView::Fetch(const std::vector<int64_t>& identifiers, b
     // Reuse one row lookup and build the requested order without an intermediate table of calls.
     std::vector<CallRow> rows;
     if (identifiers.empty()) return rows;
-    ReadTransaction transaction(database_);
+    ReadTransaction transaction(database_.get());
     rows.reserve(identifiers.size());
-    Statement calls(database_, (CallSelect(false, includeSummary, thread_ != 0,
-        HasProcessIndex(database_), markSql_) + "WHERE c.rowid=?1").c_str());
+    Statement calls(database_.get(), (CallSelect(false, includeSummary, thread_ != 0,
+        HasProcessIndex(database_.get()), markSql_) + "WHERE c.rowid=?1").c_str());
     sqlite3_bind_int(calls.value, 11, static_cast<int>(ApiCategory::Unclassified));
     for (auto identifier : identifiers)
     {
         calls.Bind(identifier);
         if (calls.Next())
         {
-            rows.push_back(ReadCall(database_, calls.value, false));
+            rows.push_back(ReadCall(database_.get(), calls.value, false));
             ApplyPending(rows.back());
-            ResolveCaller(page_.modules, rows.back());
+            ResolveCaller(modules_, rows.back());
         }
-        SqlCheck(sqlite3_reset(calls.value), database_);
+        calls.Reset();
     }
     return rows;
 }
@@ -998,17 +991,16 @@ std::vector<CallRow> TraceView::Rows(uint64_t index, uint32_t limit, bool includ
     }
 
     // Seek to the nearest checkpoint at or before the index, then skip the remainder of its gap.
-    ReadTransaction transaction(database_);
-    auto next = std::upper_bound(checkpoints_.begin(), checkpoints_.end(), index,
-        [](uint64_t value, const Checkpoint& checkpoint) { return value < checkpoint.index; });
+    ReadTransaction transaction(database_.get());
+    auto next = std::ranges::upper_bound(checkpoints_, index, {}, &Checkpoint::index);
     bool seek = next != checkpoints_.begin();
     std::string direction = order_ == ViewOrder::Oldest ? "" : " DESC";
-    auto sql = CallSelect(false, includeSummary, thread_ != 0, HasProcessIndex(database_), markSql_) +
+    auto sql = CallSelect(false, includeSummary, thread_ != 0, HasProcessIndex(database_.get()), markSql_) +
         "WHERE +c.rowid<=?1" + SnapshotWhere();
     if (seek) sql += order_ == ViewOrder::Oldest ? " AND (c.started,c.target,c.id)>=(?2,?3,?4)" :
         " AND (c.started,c.target,c.id)<=(?2,?3,?4)";
     sql += " ORDER BY c.started" + direction + ",c.target" + direction + ",c.id" + direction + " LIMIT ?8 OFFSET ?9";
-    Statement calls(database_, sql.c_str());
+    Statement calls(database_.get(), sql.c_str());
     calls.Bind(bound_);
     if (seek) BindKey(calls.value, 2, (next - 1)->key);
     sqlite3_bind_int64(calls.value, 8, limit);
@@ -1016,11 +1008,11 @@ std::vector<CallRow> TraceView::Rows(uint64_t index, uint32_t limit, bool includ
     sqlite3_bind_int(calls.value, 11, static_cast<int>(ApiCategory::Unclassified));
     std::vector<CallRow> rows;
     rows.reserve(limit);
-    while (calls.Next()) rows.push_back(ReadCall(database_, calls.value, false));
+    while (calls.Next()) rows.push_back(ReadCall(database_.get(), calls.value, false));
     for (auto& row : rows)
     {
         ApplyPending(row);
-        ResolveCaller(page_.modules, row);
+        ResolveCaller(modules_, row);
     }
     return rows;
 }
@@ -1032,7 +1024,7 @@ uint64_t TraceView::Rank(const Key& key)
         return std::lower_bound(checkpoints_.begin(), checkpoints_.end(), key,
             [this](const Checkpoint& checkpoint, const Key& value) { return Before(checkpoint.key, value); }) -
             checkpoints_.begin();
-    ReadTransaction transaction(database_);
+    ReadTransaction transaction(database_.get());
     auto next = std::upper_bound(checkpoints_.begin(), checkpoints_.end(), key,
         [this](const Key& value, const Checkpoint& checkpoint) { return Before(value, checkpoint.key); });
     bool seek = next != checkpoints_.begin();
@@ -1041,7 +1033,7 @@ uint64_t TraceView::Rank(const Key& key)
         " AND (c.started,c.target,c.id)>(?5,?6,?7)";
     if (seek) sql += order_ == ViewOrder::Oldest ? " AND (c.started,c.target,c.id)>=(?2,?3,?4)" :
         " AND (c.started,c.target,c.id)<=(?2,?3,?4)";
-    Statement rank(database_, sql.c_str());
+    Statement rank(database_.get(), sql.c_str());
     rank.Bind(bound_);
     if (seek) BindKey(rank.value, 2, (next - 1)->key);
     BindKey(rank.value, 5, key);
@@ -1051,16 +1043,15 @@ uint64_t TraceView::Rank(const Key& key)
 
 int64_t TraceView::Locate(int64_t target, uint64_t callId)
 {
-    ReadTransaction transaction(database_);
-    Statement call(database_, ("SELECT c.started,c.rowid FROM calls c WHERE c.target=?2 AND c.id=?3 "
+    ReadTransaction transaction(database_.get());
+    Statement call(database_.get(), ("SELECT c.started,c.rowid FROM calls c WHERE c.target=?2 AND c.id=?3 "
         "AND c.rowid<=?1" + SnapshotWhere()).c_str());
     call.Bind(bound_, target, callId);
     if (!call.Next()) return -1;
     if (order_ == ViewOrder::Slowest)
     {
         auto row = sqlite3_column_int64(call.value, 1);
-        auto found = std::find_if(slowest_.begin(), slowest_.end(),
-            [row](const std::pair<int64_t, int64_t>& entry) { return entry.second == row; });
+        auto found = std::ranges::find(slowest_, row, &std::pair<int64_t, int64_t>::second);
         return !complete_ || found == slowest_.end() ? -1 : found - slowest_.begin();
     }
     Key key{sqlite3_column_int64(call.value, 0), target, callId};
@@ -1089,9 +1080,10 @@ TraceView::Match TraceView::Seek(int64_t target, uint64_t callId, bool forward)
 {
     // Steps to the listed call after or before a given call, which need not be listed itself; the ends wrap.
     if (!complete_ || !count_) return {};
-    ReadTransaction transaction(database_);
+    ReadTransaction transaction(database_.get());
     uint64_t index = forward ? 0 : count_ - 1;
-    Statement call(database_, "SELECT started,rowid,ended-started FROM calls WHERE target=?1 AND id=?2 AND rowid<=?3");
+    Statement call(database_.get(), "SELECT started,rowid,ended-started FROM calls "
+        "WHERE target=?1 AND id=?2 AND rowid<=?3");
     call.Bind(target, callId, bound_);
     if (callId && call.Next())
     {
@@ -1100,7 +1092,7 @@ TraceView::Match TraceView::Seek(int64_t target, uint64_t callId, bool forward)
         if (order_ == ViewOrder::Slowest)
         {
             std::pair entry{sqlite3_column_int64(call.value, 2), sqlite3_column_int64(call.value, 1)};
-            auto position = std::lower_bound(slowest_.begin(), slowest_.end(), entry, Longer);
+            auto position = std::ranges::lower_bound(slowest_, entry, Longer);
             rank = position - slowest_.begin();
             listed = position != slowest_.end() && *position == entry;
         }
@@ -1110,7 +1102,7 @@ TraceView::Match TraceView::Seek(int64_t target, uint64_t callId, bool forward)
             auto rows = Rows(rank, 1, false);
             listed = !rows.empty() && rows[0].target == target && rows[0].id == callId;
         }
-        index = forward ? (rank + listed) % count_ : (rank + count_ - 1) % count_;
+        index = forward ? (rank + (listed ? 1 : 0)) % count_ : (rank + count_ - 1) % count_;
     }
     auto rows = Rows(index, 1, false);
     if (rows.empty()) return {};
@@ -1124,13 +1116,17 @@ static int64_t AddDuration(int64_t total, int64_t duration)
     return total + duration;
 }
 
+bool TraceView::SparseSummary() const
+{
+    return order_ != ViewOrder::Slowest && complete_ && stride_ == 1 && count_ * 4 < static_cast<uint64_t>(bound_);
+}
+
 bool TraceView::Summarize(uint32_t budgetMilliseconds, bool restart)
 {
     // Totals accumulate over bounded row ranges so a long pass shares the connection with other requests.
-    ReadTransaction transaction(database_);
+    ReadTransaction transaction(database_.get());
     bool ranked = order_ == ViewOrder::Slowest;
-    bool sparse = !ranked && complete_ && stride_ == 1 &&
-        count_ * 4 < static_cast<uint64_t>(bound_);
+    bool sparse = SparseSummary();
     if (restart || summaryRevision_ != revision_)
     {
         summaryRevision_ = revision_;
@@ -1152,7 +1148,7 @@ bool TraceView::Summarize(uint32_t budgetMilliseconds, bool restart)
     bool byId = sparse || ranked;
     auto selection = byId ? "WHERE c.rowid=?1" :
         "NOT INDEXED WHERE c.rowid>?1 AND c.rowid<=?2" + SnapshotWhere() + " ORDER BY c.rowid";
-    Statement calls(database_, ("SELECT c.target,c.api,c.flags,c.ended-c.started,c.rowid FROM calls c " +
+    Statement calls(database_.get(), ("SELECT c.target,c.api,c.flags,c.ended-c.started,c.rowid FROM calls c " +
         selection).c_str());
     auto pending = std::ranges::upper_bound(pending_, summaryRow_, {}, &PendingCall::row);
     while (summaryRow_ < summaryBound_)
@@ -1187,7 +1183,7 @@ bool TraceView::Summarize(uint32_t budgetMilliseconds, bool restart)
                 totals.longest = std::max(totals.longest, duration);
             }
         }
-        SqlCheck(sqlite3_reset(calls.value), database_);
+        calls.Reset();
         summaryRow_ = last;
         if ((!byId || !(summaryRow_ & 255)) && std::chrono::steady_clock::now() >= deadline) break;
     }
@@ -1204,9 +1200,9 @@ double TraceView::SummaryProgress() const
 std::vector<ApiSummary> TraceView::Summary()
 {
     // Calls from every process and runtime definition of one API are reported together.
-    ReadTransaction transaction(database_);
+    ReadTransaction transaction(database_.get());
     std::map<std::pair<std::string, std::string>, ApiSummary> merged;
-    Statement identity(database_, "SELECT COALESCE(d.module,a.module,''),COALESCE(d.name,a.name,'Unknown API'),"
+    Statement identity(database_.get(), "SELECT COALESCE(d.module,a.module,''),COALESCE(d.name,a.name,'Unknown API'),"
         "COALESCE(d.category,a.category,?3) FROM (SELECT 1) LEFT JOIN apis a ON a.target=0 AND a.id=?2 "
         "LEFT JOIN apis d ON d.target=?1 AND d.id=?2");
     sqlite3_bind_int(identity.value, 3, static_cast<int>(ApiCategory::Unclassified));
@@ -1227,7 +1223,7 @@ std::vector<ApiSummary> TraceView::Summary()
             entry.total = AddDuration(entry.total, totals.total);
             entry.longest = std::max(entry.longest, totals.longest);
         }
-        SqlCheck(sqlite3_reset(identity.value), database_);
+        identity.Reset();
     }
     std::vector<ApiSummary> result;
     for (auto& [key, entry] : merged) result.push_back(std::move(entry));
@@ -1239,9 +1235,9 @@ TraceView::Density TraceView::Timeline(uint32_t buckets, uint32_t budgetMillisec
     // The strip spans the whole capture so positions stay comparable from one filter to the next.
     Density density;
     if (order_ == ViewOrder::Slowest || !buckets || checkpoints_.empty()) return density;
-    ReadTransaction transaction(database_);
+    ReadTransaction transaction(database_.get());
     {
-        Statement first(database_, "SELECT min(started) FROM calls");
+        Statement first(database_.get(), "SELECT min(started) FROM calls");
         if (!first.Next() || sqlite3_column_type(first.value, 0) == SQLITE_NULL)
             return density;
         density.begin = sqlite3_column_int64(first.value, 0);
@@ -1271,14 +1267,24 @@ TraceView::Density TraceView::Timeline(uint32_t buckets, uint32_t budgetMillisec
 
     // The failure predicate lets SQLite use the partial index or a narrower process or thread index.
     auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(budgetMilliseconds);
-    sqlite3_progress_handler(database_, SqliteProgressInterval, [](void* context) -> int
+    sqlite3_progress_handler(database_.get(), SqliteProgressInterval, [](void* context) -> int
     {
         return QueryWork::Interrupt(nullptr) ||
             std::chrono::steady_clock::now() >= *static_cast<std::chrono::steady_clock::time_point*>(context);
     }, &deadline);
+
+    // The deadline belongs to this request, even if preparing or reading the failure query throws.
+    struct RestoreProgress
+    {
+        sqlite3* database;
+        ~RestoreProgress()
+        {
+            sqlite3_progress_handler(database, SqliteProgressInterval, QueryWork::Interrupt, nullptr);
+        }
+    } restore{database_.get()};
     {
         auto pending = pending_.empty() ? std::string{} : " AND snapshot_flags(c.rowid,NULL) IS NULL";
-        Statement failed(database_, ("SELECT c.started FROM calls c"
+        Statement failed(database_.get(), ("SELECT c.started FROM calls c"
             " WHERE (c.flags & " + std::to_string(Failed) + ") != 0 AND +c.rowid<=?1" +
             pending + SnapshotWhere() + " ORDER BY c.started").c_str());
         failed.Bind(bound_);
@@ -1292,24 +1298,34 @@ TraceView::Density TraceView::Timeline(uint32_t buckets, uint32_t budgetMillisec
             ++density.failures[slot(sqlite3_column_int64(failed.value, 0))];
         if (status != SQLITE_DONE) density.failures.clear();
     }
-    sqlite3_progress_handler(database_, SqliteProgressInterval, QueryWork::Interrupt, nullptr);
     return density;
 }
 
-TracePage TraceView::Metadata()
+TracePage TraceView::Metadata(uint64_t knownThreads)
 {
-    ReadTransaction transaction(database_);
+    ReadTransaction transaction(database_.get());
     TracePage page = page_;
-    Statement session(database_, "SELECT total_calls FROM session");
-    if (session.Next()) page.totalCalls = sqlite3_column_int64(session.value, 0);
-    ReadTargets(database_, page);
-    Statement threads(database_, "SELECT target,tid FROM threads ORDER BY tid,target");
-    while (threads.Next())
-        page.traceThreads.push_back({sqlite3_column_int64(threads.value, 0),
-            static_cast<uint32_t>(sqlite3_column_int64(threads.value, 1))});
+    if (auto total = Scalar("SELECT total_calls FROM session")) page.totalCalls = *total;
+    ReadTargets(database_.get(), page);
+
+    // Thread identities are append-only during capture. Count and list them in the same snapshot.
+    bool listThreads = true;
+    if (knownThreads != UINT64_MAX)
+    {
+        if (auto count = Scalar("SELECT count(*) FROM threads"))
+            listThreads = static_cast<uint64_t>(*count) != knownThreads;
+    }
+    if (listThreads)
+    {
+        auto& rows = page.traceThreads.emplace();
+        Statement threads(database_.get(), "SELECT target,tid FROM threads ORDER BY tid,target");
+        while (threads.Next())
+            rows.push_back({sqlite3_column_int64(threads.value, 0),
+                static_cast<uint32_t>(sqlite3_column_int64(threads.value, 1))});
+    }
 
     // Saved traces identify skipped children by the diagnostic's recorded PID prefix.
-    Statement diagnostics(database_, "SELECT target,message,message GLOB 'Child [0-9]*: *' "
+    Statement diagnostics(database_.get(), "SELECT target,message,message GLOB 'Child [0-9]*: *' "
         "FROM diagnostics ORDER BY timestamp,rowid");
     while (diagnostics.Next())
     {
