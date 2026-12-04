@@ -7,7 +7,7 @@ namespace Detourist
 {
 std::array<CategoryDefinition, static_cast<uint32_t>(ApiCategory::Count)> CategoryDefinitions{};
 CatalogView CategoryCatalog;
-std::atomic_flag CategoryCatalogGate = ATOMIC_FLAG_INIT;
+static std::atomic_flag CategoryCatalogGate = ATOMIC_FLAG_INIT;
 
 bool BindApiCategories(const CatalogView& catalog)
 {
@@ -111,7 +111,7 @@ ApiCategory CatalogView::ClassifyApi(const char* module, const char* name) const
         memmove(value + rule.replacementBytes, value + rule.patternBytes, tail);
         memcpy(value, replacement, rule.replacementBytes);
         value[rule.replacementBytes + tail] = 0;
-        std::fill(std::begin(pairs[target]), std::end(pairs[target]), 0);
+        std::ranges::fill(pairs[target], 0);
         pairsReady[target] = false;
     }
     return ApiCategory::Unclassified;

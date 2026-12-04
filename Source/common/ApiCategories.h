@@ -30,5 +30,5 @@ inline const CategoryDefinition& Category(ApiCategory category)
 }
 ApiCategory ClassifyApi(const char* module, const char* name);
 class CatalogView;
-bool BindApiCategories(const CatalogView& catalog);
+[[nodiscard]] bool BindApiCategories(const CatalogView& catalog);
 }

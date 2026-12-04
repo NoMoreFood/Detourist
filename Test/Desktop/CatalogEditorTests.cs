@@ -266,6 +266,28 @@ public static partial class Program
             await Until(() => Elements(window).OfType<DataGrid>().SelectMany(grid => grid.Items.OfType<CatalogType>())
                 .Any(item => item.Name == "SIZE_T" && item.Size == 4), "The editor did not select x86 layouts.");
             await Program.SaveView(window, "catalog-types-x86");
+
+            // Pasting an invalid layout into a stored type must leave the editor and the catalog usable.
+            var typeGrid = Elements(window).OfType<DataGrid>().Single(item => item.Items.OfType<CatalogType>().Any());
+            typeGrid.SelectedItem = typeGrid.Items.OfType<CatalogType>().Single(item => item.Name == "SIZE_T");
+            var layout = Control<TextBox>("Type layout");
+            var original = layout.Text;
+            foreach (var invalid in new[]
+            {
+                """{"kind":"Integer","size":4,"size":8}""",
+                """{"kind":"Enum","size":4,"choices":[{"name":"Other","value":1.5}]}"""
+            })
+            {
+                try
+                {
+                    layout.Text = invalid;
+                    Control<Button>("Save type").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                    Require(window.IsEnabled && Control<Button>("Revert type").IsEnabled,
+                        "An invalid type layout reached the catalog writer.");
+                }
+                finally { Control<Button>("Revert type").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent)); }
+                Require(layout.Text == original, "Reverting an invalid layout did not restore the stored type.");
+            }
             architecture.SelectedIndex = 0;
             await Until(() => Elements(window).OfType<DataGrid>().SelectMany(grid => grid.Items.OfType<CatalogType>())
                 .Any(item => item.Name == "SIZE_T" && item.Size == 8), "The editor did not restore x64 layouts.");

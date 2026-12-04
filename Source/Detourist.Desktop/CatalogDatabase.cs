@@ -6,7 +6,7 @@ namespace Detourist.Desktop;
 
 public sealed class CatalogDatabase : IDisposable
 {
-    private readonly object gate = new();
+    private readonly Lock gate = new();
     private readonly Dictionary<(string Name, string Module, string Description), ApiSignature?> functions = [];
     private readonly Dictionary<string, TypeLayout?> types = [];
     private readonly Queue<(string Name, string Module, string Description)> functionOrder = [];
@@ -20,32 +20,24 @@ public sealed class CatalogDatabase : IDisposable
         get { lock (gate) return (functions.Count, types.Count, queries); }
     }
 
+    internal static string DefaultPath(int pointerSize)
+    {
+        var configured = Environment.GetEnvironmentVariable(pointerSize == 4 ?
+            "DETOURIST_API_CATALOG_X86" : "DETOURIST_API_CATALOG");
+        if (!string.IsNullOrEmpty(configured)) return configured;
+        var x86 = Path.Combine(AppContext.BaseDirectory, "x86", "ApiCatalog.sqlite");
+        return pointerSize == 4 && File.Exists(x86) ? x86 : Path.Combine(AppContext.BaseDirectory, "ApiCatalog.sqlite");
+    }
+
     public CatalogDatabase(string? catalogPath = null, int pointerSize = 8)
     {
-        var configuredPath = Environment.GetEnvironmentVariable(pointerSize == 4 ?
-            "DETOURIST_API_CATALOG_X86" : "DETOURIST_API_CATALOG");
-        var path = catalogPath ?? (string.IsNullOrEmpty(configuredPath) ? null : configuredPath);
-        if (path is null)
-        {
-            var x86 = Path.Combine(AppContext.BaseDirectory, "x86", "ApiCatalog.sqlite");
-            path = pointerSize == 4 && File.Exists(x86) ? x86 :
-                Path.Combine(AppContext.BaseDirectory, "ApiCatalog.sqlite");
-        }
+        var path = catalogPath ?? DefaultPath(pointerSize);
         try
         {
             Check(Open(path, out database, OpenReadOnlyUri, 0));
-            Check(SelectArchitecture(database, pointerSize));
-            var configured = Exec(database, "PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA mmap_size=268435456;",
-                0, 0, out var error);
-            if (error != 0) Free(error);
-            Check(configured);
-            Check(Prepare(database, "PRAGMA user_version", -1, out var version, 0));
-            try
-            {
-                if (!Row(version) || Integer(version, 0) != Protocol.ApiCatalogSchemaVersion)
-                    throw new IOException("Unsupported API catalog schema.");
-            }
-            finally { FinalizeStatement(version); }
+            SelectArchitecture(database, pointerSize);
+            Check(Exec(database, "PRAGMA query_only=ON; PRAGMA cache_size=-2048; PRAGMA mmap_size=268435456;"));
+            CheckSchema(database);
             Check(Prepare(database, "SELECT f.module,f.result,f.signature,f.description,f.variant " +
                 "FROM functions f WHERE f.name=?1 UNION ALL " +
                 "SELECT a.alias,f.result,f.signature,f.description,f.variant FROM functions f " +
@@ -70,7 +62,7 @@ public sealed class CatalogDatabase : IDisposable
             int current;
             try
             {
-                if (!Row(changeQuery)) throw new IOException("Cannot inspect API catalog changes.");
+                if (!NextRow(database, changeQuery)) throw new IOException("Cannot inspect API catalog changes.");
                 current = Integer(changeQuery, 0);
             }
             finally { Reset(changeQuery); }
@@ -101,7 +93,7 @@ public sealed class CatalogDatabase : IDisposable
             {
                 Check(BindText(functionQuery, 1, name, -1, -1));
                 ++queries;
-                while (Row(functionQuery))
+                while (NextRow(database, functionQuery))
                 {
                     var origin = Text(functionQuery, 0);
                     if (!ApiMetadata.MatchesModule(origin, module, name)) continue;
@@ -128,6 +120,8 @@ public sealed class CatalogDatabase : IDisposable
         }
     }
 
+    internal static TypeLayout? ParseLayout(string text) => JsonSerializer.Deserialize<TypeLayout>(text, json);
+
     public TypeLayout? Type(string name)
     {
         lock (gate)
@@ -138,7 +132,7 @@ public sealed class CatalogDatabase : IDisposable
             {
                 Check(BindText(typeQuery, 1, name, -1, -1));
                 ++queries;
-                result = Row(typeQuery) ? JsonSerializer.Deserialize<TypeLayout>(Text(typeQuery, 0), json) : null;
+                result = NextRow(database, typeQuery) ? ParseLayout(Text(typeQuery, 0)) : null;
             }
             finally { Reset(typeQuery); }
             if (types.Count >= 8192) types.Remove(typeOrder.Dequeue());
@@ -146,13 +140,6 @@ public sealed class CatalogDatabase : IDisposable
             typeOrder.Enqueue(name);
             return result;
         }
-    }
-
-    private bool Row(nint statement)
-    {
-        var result = Step(statement);
-        if (result is not SqliteRow and not SqliteDone) Check(result);
-        return result == SqliteRow;
     }
 
     private void Check(int result) => SqliteNative.Check(database, result);
@@ -167,9 +154,9 @@ public sealed class CatalogDatabase : IDisposable
     {
         lock (gate)
         {
-        if (functionQuery != 0) FinalizeStatement(functionQuery);
-        if (typeQuery != 0) FinalizeStatement(typeQuery);
-        if (changeQuery != 0) FinalizeStatement(changeQuery);
+            if (functionQuery != 0) FinalizeStatement(functionQuery);
+            if (typeQuery != 0) FinalizeStatement(typeQuery);
+            if (changeQuery != 0) FinalizeStatement(changeQuery);
             if (database != 0) Close(database);
             database = functionQuery = typeQuery = changeQuery = 0;
         }

@@ -119,11 +119,15 @@ enum class ExportResultRule : uint8_t
     Unknown, Negative, Zero, MinusOne, NonZero, NonPositive
 };
 
+constexpr uint64_t ExportResultMask(uint8_t bytes)
+{
+    return bytes == 1 ? UINT8_MAX : bytes == 2 ? UINT16_MAX : bytes == 4 ? UINT32_MAX : UINT64_MAX;
+}
+
 constexpr bool ExportResultFailed(ExportResultRule rule, uint8_t bytes, uint64_t result)
 {
     if (rule == ExportResultRule::Unknown) return false;
-    auto mask = bytes == 1 ? UINT64_C(0xFF) : bytes == 2 ? UINT64_C(0xFFFF) :
-        bytes == 4 ? UINT64_C(0xFFFFFFFF) : UINT64_MAX;
+    const auto mask = ExportResultMask(bytes);
     if (rule == ExportResultRule::Negative || rule == ExportResultRule::NonPositive)
     {
         auto sign = bytes == 1 ? UINT64_C(0x80) : bytes == 2 ? UINT64_C(0x8000) :
@@ -140,11 +144,15 @@ constexpr bool ExportResultFailed(ExportResultRule rule, uint8_t bytes, uint64_t
     const uint32_t* successes, uint8_t count)
 {
     if (rule == ExportResultRule::Unknown ? !count : !ExportResultFailed(rule, bytes, result)) return false;
-    auto mask = bytes == 1 ? UINT64_C(0xff) : bytes == 2 ? UINT64_C(0xffff) :
-        bytes == 4 ? UINT64_C(0xffffffff) : UINT64_MAX;
+    const auto mask = ExportResultMask(bytes);
     for (uint8_t index = 0; index < count; ++index)
         if ((result & mask) == successes[index]) return false;
     return true;
+}
+
+constexpr bool RequiresBuiltinPlan(Api api)
+{
+    return IsWin32Api(api) || IsNativeApi(api) || IsWin32uApi(api);
 }
 
 struct CatalogPlan
@@ -174,7 +182,7 @@ struct CatalogOrdinal
 class CatalogView
 {
 public:
-    bool Open(const void* data, size_t bytes, uint32_t pointerSize = sizeof(void*));
+    [[nodiscard]] bool Open(const void* data, size_t bytes, uint32_t pointerSize = sizeof(void*));
     const CatalogHeader* Header() const { return header_; }
     const CatalogApi* Builtins() const;
     const CatalogPlan* BuiltinPlan(Api api) const;
@@ -195,13 +203,15 @@ public:
     const ExportMember* Members(const CatalogPlan& plan) const;
     const uint32_t* SuccessValues(const CatalogPlan& plan) const;
 private:
+    template<class T> const T* PlanArray(uint32_t offset, uint32_t count, uint32_t limit) const;
     const std::byte* data_ = nullptr;
     const CatalogHeader* header_ = nullptr;
 };
 
-bool PublicFailure(Api api, uint64_t result);
-bool CatalogModuleMatches(const char* pattern, const char* module);
-bool BindApiDefinitions(const CatalogView& catalog);
+[[nodiscard]] bool PublicFailure(Api api, uint64_t result);
+[[nodiscard]] bool CatalogModuleMatches(const char* pattern, const char* module);
+[[nodiscard]] bool BindApiMetadata(const CatalogView& catalog);
+[[nodiscard]] bool BindApiDefinitions(const CatalogView& catalog);
 static_assert(sizeof(ExportSignature) == 44 && sizeof(ExportParameter) == 24 && sizeof(ExportMember) == 20 &&
     sizeof(CatalogPlan) == 96 && sizeof(CatalogInterface) == 32 && sizeof(CatalogOrdinal) == 12 &&
     sizeof(CatalogModuleAlias) == 8 && sizeof(CatalogCategory) == 12 && sizeof(CatalogCategoryRule) == 28);

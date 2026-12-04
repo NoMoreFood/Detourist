@@ -9,7 +9,7 @@ namespace Detourist
 {
 constexpr int SqliteProgressInterval = 4096;
 
-inline int SelectCatalogArchitecture(sqlite3* database, uint32_t pointerSize, bool writable = false)
+[[nodiscard]] inline int SelectCatalogArchitecture(sqlite3* database, uint32_t pointerSize, bool writable = false)
 {
     if (pointerSize != 4 && pointerSize != 8) return SQLITE_MISUSE;
     if (pointerSize == 8) return SQLITE_OK;

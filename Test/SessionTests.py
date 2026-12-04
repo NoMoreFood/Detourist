@@ -453,8 +453,11 @@ def catalog_policy(arguments, root):
         connection.commit()
     environment = {**os.environ, "DETOURIST_API_CATALOG": str(catalog_path)}
     with Collector(arguments.collector, env=environment) as collector:
+        preview = collector.call("hello")
         started = time.perf_counter()
+        collector.call("validateCatalog")
         hello = collector.call("hello")
+        assert preview == hello
         print(f"Catalog policy and hello: {(time.perf_counter() - started) * 1000:.1f} ms", flush=True)
         labels = {item["id"]: item for item in hello["categories"]}
         assert labels[registry]["name"] == "Catalog registry"
@@ -519,6 +522,15 @@ def catalog_policy(arguments, root):
                 with closing(sqlite3.connect(catalog_path)) as connection:
                     connection.execute("UPDATE category_rules SET " + field + "=? WHERE position=0", (original,))
                     connection.commit()
+    # Browsing needs display metadata even when the recording plans fail validation.
+    with closing(sqlite3.connect(catalog_path)) as connection:
+        connection.execute("UPDATE catalog_capture_parameter_extents SET actual_offset=65536 "
+            "WHERE function_id=(SELECT min(function_id) FROM catalog_capture_parameter_extents WHERE architecture=0)")
+        connection.commit()
+    with Collector(arguments.collector, env=environment) as collector:
+        preview = collector.call("hello")
+        assert "capture extent" in collector.call("validateCatalog", expected=False)
+        assert collector.call("hello") == preview
     print("Catalog category rules, labels, rewrites, reloads and validation passed.", flush=True)
 
 

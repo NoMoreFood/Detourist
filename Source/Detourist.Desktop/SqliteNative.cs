@@ -6,8 +6,8 @@ namespace Detourist.Desktop;
 internal static class SqliteNative
 {
     private const string Library = "DetouristSqlite.dll";
-    internal const int SqliteRow = 100;
-    internal const int SqliteDone = 101;
+    private const int SqliteRow = 100;
+    private const int SqliteDone = 101;
     internal const int OpenReadOnlyUri = 1 | 0x8000;
     internal const int OpenReadWriteUri = 2 | 0x8000;
     internal const int ColumnTypeInteger = 1;
@@ -24,32 +24,44 @@ internal static class SqliteNative
     internal static string Text(nint statement, int column) =>
         Marshal.PtrToStringUTF8(ColumnText(statement, column)) ?? "";
 
-    internal static int SelectArchitecture(nint database, int pointerSize, bool writable = false)
+    internal static bool NextRow(nint database, nint statement)
+    {
+        var result = Step(statement);
+        if (result is not SqliteRow and not SqliteDone) Check(database, result);
+        return result == SqliteRow;
+    }
+
+    internal static void CheckSchema(nint database)
+    {
+        Check(database, Prepare(database, "PRAGMA user_version", -1, out var version, 0));
+        try
+        {
+            if (!NextRow(database, version) || Integer(version, 0) != Protocol.ApiCatalogSchemaVersion)
+                throw new IOException("Unsupported API catalog schema.");
+        }
+        finally { FinalizeStatement(version); }
+    }
+
+    internal static void SelectArchitecture(nint database, int pointerSize, bool writable = false)
     {
         if (pointerSize is not (4 or 8)) throw new ArgumentOutOfRangeException(nameof(pointerSize));
-        if (pointerSize == 8) return 0;
+        if (pointerSize == 8) return;
 
         // Select stored records; temporary views and edit triggers belong only to this connection.
-        var result = Prepare(database, "SELECT sql FROM sqlite_schema WHERE type='view' OR " +
+        Check(database, Prepare(database, "SELECT sql FROM sqlite_schema WHERE type='view' OR " +
             (writable ? "(type='trigger' AND tbl_name IN (SELECT name FROM sqlite_schema WHERE type='view'))" : "0") +
-            " ORDER BY type DESC,name", -1, out var statement, 0);
-        if (result != 0) return result;
+            " ORDER BY type DESC,name", -1, out var statement, 0));
         var definitions = new List<string>();
         try
         {
-            while ((result = Step(statement)) == SqliteRow)
-                definitions.Add(Text(statement, 0));
+            while (NextRow(database, statement)) definitions.Add(Text(statement, 0));
         }
         finally { FinalizeStatement(statement); }
-        if (result != SqliteDone) return result;
         foreach (var definition in definitions)
         {
             var sql = definition.Insert(7, "TEMP ").Replace("/*architecture*/8", "4");
-            result = Exec(database, sql, 0, 0, out var error);
-            if (error != 0) Free(error);
-            if (result != 0) return result;
+            Check(database, Exec(database, sql));
         }
-        return 0;
     }
 
     [DllImport(Library, EntryPoint = "sqlite3_open_v2", CallingConvention = CallingConvention.Cdecl)]
@@ -72,7 +84,7 @@ internal static class SqliteNative
     [DllImport(Library, EntryPoint = "sqlite3_bind_null", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int BindNull(nint statement, int index);
     [DllImport(Library, EntryPoint = "sqlite3_step", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int Step(nint statement);
+    private static extern int Step(nint statement);
     [DllImport(Library, EntryPoint = "sqlite3_column_count", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int ColumnCount(nint statement);
     [DllImport(Library, EntryPoint = "sqlite3_column_type", CallingConvention = CallingConvention.Cdecl)]
@@ -87,17 +99,13 @@ internal static class SqliteNative
     internal static extern nint ColumnBlob(nint statement, int column);
     [DllImport(Library, EntryPoint = "sqlite3_column_bytes", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int ColumnBytes(nint statement, int column);
-    [DllImport(Library, EntryPoint = "sqlite3_changes", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern int Changes(nint database);
     [DllImport(Library, EntryPoint = "sqlite3_finalize", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int FinalizeStatement(nint statement);
     [DllImport(Library, EntryPoint = "sqlite3_errmsg", CallingConvention = CallingConvention.Cdecl)]
     internal static extern nint ErrorMessage(nint database);
     [DllImport(Library, EntryPoint = "sqlite3_exec", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int Exec(nint database, [MarshalAs(UnmanagedType.LPUTF8Str)] string sql,
-        nint callback, nint argument, out nint error);
-    [DllImport(Library, EntryPoint = "sqlite3_free", CallingConvention = CallingConvention.Cdecl)]
-    internal static extern void Free(nint pointer);
+        nint callback = default, nint argument = default, nint error = default);
     [DllImport(Library, EntryPoint = "sqlite3_column_int", CallingConvention = CallingConvention.Cdecl)]
     internal static extern int Integer(nint statement, int column);
     [DllImport(Library, EntryPoint = "sqlite3_reset", CallingConvention = CallingConvention.Cdecl)]

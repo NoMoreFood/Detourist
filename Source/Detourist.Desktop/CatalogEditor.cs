@@ -38,7 +38,7 @@ public sealed class CatalogStore : IDisposable
     {
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
-    private readonly object gate = new();
+    private readonly Lock gate = new();
     private nint database;
     public string Path { get; }
     public bool ReadOnly { get; }
@@ -61,6 +61,7 @@ public sealed class CatalogStore : IDisposable
                 source.signature WHEN '' THEN 0
                     ELSE length(source.signature)-length(replace(source.signature,char(10),''))+1
                 END)
+        RETURNING 1
         """;
     private const string FunctionColumns = """
         f.id,f.module,f.name,f.variant,f.result,f.signature,f.summary,r.rule,s.text,p.status_result,p.argument_count,
@@ -76,18 +77,19 @@ public sealed class CatalogStore : IDisposable
         Path = System.IO.Path.GetFullPath(path);
         if (!File.Exists(Path)) throw new FileNotFoundException("The API catalog does not exist.", Path);
         var writable = (File.GetAttributes(Path) & FileAttributes.ReadOnly) == 0;
-        if (!writable || Open(Path, out database, OpenReadWriteUri, 0) != 0 || DatabaseReadOnly(database, "main") == 1)
-        {
-            if (database != 0) Close(database);
-            Check(Open(Path, out database, OpenReadOnlyUri, 0));
-            ReadOnly = true;
-        }
-        BusyTimeout(database, 5000);
         try
         {
-            if (Query("PRAGMA user_version") is not [[(long)Protocol.ApiCatalogSchemaVersion]])
-                throw new IOException("Unsupported API catalog schema.");
-            Check(SelectArchitecture(database, pointerSize, !ReadOnly));
+            if (!writable || Open(Path, out database, OpenReadWriteUri, 0) != 0 ||
+                DatabaseReadOnly(database, "main") == 1)
+            {
+                if (database != 0) Close(database);
+                database = 0;
+                Check(Open(Path, out database, OpenReadOnlyUri, 0));
+                ReadOnly = true;
+            }
+            BusyTimeout(database, 5000);
+            CheckSchema(database);
+            SelectArchitecture(database, pointerSize, !ReadOnly);
             PointerSize = Query("SELECT json_extract(layout,'$.size') FROM types WHERE name='SIZE_T'") switch
             {
                 [[4L]] => 4, [[8L]] => 8, _ => throw new IOException("The catalog has no valid pointer width.")
@@ -129,10 +131,11 @@ public sealed class CatalogStore : IDisposable
         string parameters, string summary, int rule, string source)
     {
         // Parameters are written one per line as a type followed by its name.
-        result = Regex.Replace(result.Trim(), @"\s+", " ");
+        static string Normalize(string type) => Regex.Replace(type, @"\s+", " ");
+        result = Normalize(result.Trim());
         var declared = new List<(string Type, string Name)>();
-        foreach (var (line, index) in parameters.Split('\n').Select((line, index) => (line.Trim(), index + 1))
-            .Where(item => item.Item1.Length > 0))
+        foreach (var (line, index) in parameters.Split('\n').Select(static (line, index) =>
+            (Text: line.Trim(), Number: index + 1)).Where(static item => item.Text.Length > 0))
         {
             if (line == "...")
             {
@@ -141,10 +144,10 @@ public sealed class CatalogStore : IDisposable
             }
             if (Regex.Match(line, @"^(.*\S)\s+([A-Za-z_]\w*)$") is not { Success: true } match)
                 return (null, $"Parameter line {index}: write the type followed by the parameter name.");
-            declared.Add((Regex.Replace(match.Groups[1].Value, @"\s+", " "), match.Groups[2].Value));
+            declared.Add((Normalize(match.Groups[1].Value), match.Groups[2].Value));
         }
         var outside = Regex.Replace(result, @"<[^<>]*>|\([^()]*\)", "");
-        if (result.Length == 0 || result.Contains('\t'))
+        if (result.Length == 0)
             return (null, "Enter the result type, such as BOOL, HRESULT or void.");
         if (Regex.IsMatch(outside, @"\b(extern|static|inline|WINAPI|APIENTRY|CALLBACK|NTAPI|PASCAL|STDMETHODCALLTYPE|" +
             @"STDAPICALLTYPE|__stdcall|__cdecl|_ACRTIMP|_DCRTIMP|_CRTIMP|DECLSPEC_IMPORT|EXTERN_C)\b"))
@@ -162,13 +165,15 @@ public sealed class CatalogStore : IDisposable
             if (name is "int" or "long" or "short" or "char" or "unsigned" or "signed" or "void" or "const")
                 return (null, $"\"{type} {name}\" lacks a parameter name.");
         }
-        var fixedCount = declared.Count - (declared.Count > 0 && declared[^1].Type == "..." ? 1 : 0);
+        var fixedCount = declared.Count - (declared is [.., { Type: "..." }] ? 1 : 0);
         if (function.Arguments is { } arguments && fixedCount != arguments)
             return (null, $"The capture plan passes {arguments} argument{(arguments == 1 ? "" : "s")}; " +
                 "declare the same number.");
         if (rule != 0 && function.ResultBytes == 0)
             return (null, "The capture plan records no result, so the function cannot have a failure rule.");
-        if (rule != function.State.Rule && function.Variant.Length == 0 && source.Trim().Length == 0)
+        source = source.Trim();
+        var ruleChanged = rule != function.State.Rule;
+        if (ruleChanged && function.Variant.Length == 0 && source.Length == 0)
             return (null, "Enter where the failure rule comes from, such as its documentation.");
 
         // A summary matching the declared parameters is not stored, so the description follows later edits.
@@ -178,11 +183,10 @@ public sealed class CatalogStore : IDisposable
         if (stored is not null && (stored.Contains('\n') || stored.Contains('\t')))
             return (null, "Keep the summary on one line.");
         var state = function.State with { Result = result, Signature = signature, Summary = stored };
-        if (rule != function.State.Rule || function.Variant.Length == 0 && state.Override is not null &&
-            source.Trim() != state.Source)
+        if (ruleChanged || function.Variant.Length == 0 && state.Override is not null && source != state.Source)
         {
             state = function.Variant.Length == 0 || state.Override is not null ?
-                state with { Override = rule, Source = source.Trim().Length > 0 ? source.Trim() : state.Source } :
+                state with { Override = rule, Source = source.Length > 0 ? source : state.Source } :
                 state with { Status = rule };
         }
         return (state, null);
@@ -209,7 +213,9 @@ public sealed class CatalogStore : IDisposable
                 desired.Override, desired.Source ?? "");
         }
         if (desired.Status is { } status) Execute("UPDATE plans SET status_result=? WHERE function_id=?", status, id);
-        for (var pass = 0; pass < 8 && Execute(InheritAliases) > 0; ++pass) { }
+
+        // RETURNING reports matched view rows, including updates routed through edit triggers.
+        for (var pass = 0; pass < 8 && Query(InheritAliases).Count > 0; ++pass) { }
         Execute("DELETE FROM sources WHERE id NOT IN (SELECT source FROM function_rules) " +
             "AND id NOT IN (SELECT source FROM pending_rules)");
     });
@@ -231,11 +237,13 @@ public sealed class CatalogStore : IDisposable
         JsonNode? node;
         try
         {
-            node = JsonNode.Parse(text);
+            // Reject ambiguous properties and values the inspector cannot represent before saving a layout.
+            node = JsonNode.Parse(text, documentOptions: new() { AllowDuplicateProperties = false });
+            CatalogDatabase.ParseLayout(text);
         }
         catch (JsonException invalid)
         {
-            return (null, "The layout is not valid JSON: " + invalid.Message);
+            return (null, "The layout could not be read. " + invalid.Message);
         }
         if (node is not JsonObject layout || layout["kind"]?.GetValueKind() != JsonValueKind.String)
             return (null, "A layout is a JSON object with a \"kind\".");
@@ -296,13 +304,15 @@ public sealed class CatalogStore : IDisposable
     {
         var columns = Query($"SELECT name FROM pragma_table_info('{table.Replace("'", "''")}')")
             .Select(row => (string)row[0]!).ToArray();
-        var quoted = columns.Select(column => '"' + column.Replace("\"", "\"\"") + '"').ToArray();
-        var where = filter.Trim().Length == 0 ? "" :
+        static string Quote(string name) => '"' + name.Replace("\"", "\"\"") + '"';
+        var quoted = columns.Select(Quote).ToArray();
+        filter = filter.Trim();
+        var where = filter.Length == 0 ? "" :
             " WHERE " + string.Join(" OR ", quoted.Select(column => $"CAST({column} AS TEXT) LIKE ?1"));
         var data = new DataTable(table);
         foreach (var column in columns) data.Columns.Add(column, typeof(string));
-        foreach (var row in Query($"SELECT {string.Join(',', quoted)} FROM \"{table.Replace("\"", "\"\"")}\"{where} " +
-            $"LIMIT {limit}", where.Length > 0 ? ["%" + filter.Trim() + "%"] : []))
+        foreach (var row in Query($"SELECT {string.Join(',', quoted)} FROM {Quote(table)}{where} " +
+            $"LIMIT {limit}", where.Length > 0 ? ["%" + filter + "%"] : []))
             data.Rows.Add([.. row.Select(value => value switch
             {
                 null => "NULL",
@@ -357,16 +367,7 @@ public sealed class CatalogStore : IDisposable
         }
     }
 
-    private int Execute(string sql, params object?[] values)
-    {
-        lock (gate)
-        {
-            // RETURNING reports matched view rows, including updates routed through edit triggers.
-            var mutation = Regex.IsMatch(sql, @"^\s*(INSERT|UPDATE|DELETE)\b", RegexOptions.IgnoreCase);
-            var rows = Query(mutation ? sql.TrimEnd().TrimEnd(';') + " RETURNING 1" : sql, values);
-            return mutation ? rows.Count : Changes(database);
-        }
-    }
+    private void Execute(string sql, params object?[] values) => Query(sql, values);
 
     private List<object?[]> Query(string sql, params object?[] values)
     {
@@ -387,9 +388,8 @@ public sealed class CatalogStore : IDisposable
                     });
                 }
                 var rows = new List<object?[]>();
-                for (int result; (result = Step(statement)) != SqliteDone;)
+                while (NextRow(database, statement))
                 {
-                    if (result != SqliteRow) Check(result);
                     var row = new object?[ColumnCount(statement)];
                     for (var column = 0; column < row.Length; ++column)
                     {
@@ -446,7 +446,7 @@ public static class CatalogValidator
             var width = catalog.Type("SIZE_T")?.Size;
             if (width is not (4 or 8)) return "The catalog has no valid pointer width.";
             await using var client = new CollectorClient(width.Value, path);
-            await client.Send("hello");
+            await client.Send("validateCatalog");
             return null;
         }
         catch (Exception error) when (error is IOException or JsonException or
@@ -502,8 +502,7 @@ public sealed class CatalogEditorWindow : ToolWindow
         ToolTip = "Rebuild indexes, reclaim unused space, update query statistics and verify catalog integrity"
     };
 
-    public static string DefaultPath => Environment.GetEnvironmentVariable("DETOURIST_API_CATALOG") is { Length: > 0 }
-        path ? path : Path.Combine(AppContext.BaseDirectory, "ApiCatalog.sqlite");
+    public static string DefaultPath => CatalogDatabase.DefaultPath(8);
     public string CatalogPath => store?.Path ?? "";
 
     public CatalogEditorWindow(string path) : base("API catalog",
@@ -985,39 +984,36 @@ public sealed class CatalogEditorWindow : ToolWindow
         // Pause delayed queries while maintenance runs, retaining selections and unsaved form values.
         var searching = searchDelay.IsEnabled;
         searchDelay.Stop();
-        IsEnabled = false;
-        Error.Foreground = (Brush)FindResource("MutedBrush");
-        Error.Text = "Optimizing catalog…";
-        var progress = new Progress<string>(message =>
-        {
-            if (!IsEnabled) Error.Text = message;
-        });
         try
         {
-            await Task.Run(() => current.Optimize(progress));
-            Error.Text = "Catalog optimized. Indexes rebuilt, space reclaimed and integrity verified.";
-        }
-        catch (IOException error)
-        {
-            Error.Foreground = (Brush)FindResource("DangerBrush");
-            Error.Text = error.Message;
+            await RunOperation("Optimizing catalog…", async () =>
+            {
+                var progress = new Progress<string>(message =>
+                {
+                    if (!IsEnabled) Error.Text = message;
+                });
+                await Task.Run(() => current.Optimize(progress));
+                Error.Text = "Catalog optimized. Indexes rebuilt, space reclaimed and integrity verified.";
+            });
         }
         finally
         {
-            IsEnabled = true;
             if (searching) searchDelay.Start();
         }
     }
 
-    private async Task Saving(Func<Task> save)
+    // Keep the form busy while the engine compiles the saved catalog.
+    private Task Saving(Func<Task> save) =>
+        RunOperation(engineChecks ? "Saving and checking with the capture engine…" : "Saving…", save);
+
+    private async Task RunOperation(string message, Func<Task> operation)
     {
-        // Keep the form busy while the engine compiles the saved catalog.
         IsEnabled = false;
         Error.Foreground = (Brush)FindResource("MutedBrush");
-        Error.Text = engineChecks ? "Saving and checking with the capture engine…" : "Saving…";
+        Error.Text = message;
         try
         {
-            await save();
+            await operation();
         }
         catch (Exception error) when (error is IOException or CatalogConflictException)
         {

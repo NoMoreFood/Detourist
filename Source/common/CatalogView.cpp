@@ -1,4 +1,5 @@
 #include "CatalogView.h"
+#include <cwchar>
 #include <cstring>
 
 namespace Detourist
@@ -181,50 +182,58 @@ const wchar_t* CatalogView::WideText(uint32_t offset) const
 {
     if (offset >= header_->bytes || offset % sizeof(wchar_t)) return nullptr;
     auto text = reinterpret_cast<const wchar_t*>(data_ + offset);
-    for (auto index = offset; index + sizeof(wchar_t) <= header_->bytes; index += sizeof(wchar_t))
-        if (!text[(index - offset) / sizeof(wchar_t)]) return text;
-    return nullptr;
+    return wmemchr(text, L'\0', (header_->bytes - offset) / sizeof(wchar_t)) ? text : nullptr;
 }
+
+template<class T> const T* CatalogView::PlanArray(uint32_t offset, uint32_t count, uint32_t limit) const
+{
+    if (count > limit || offset % alignof(T) || uint64_t{offset} + uint64_t{count} * sizeof(T) > header_->bytes)
+        return nullptr;
+    return reinterpret_cast<const T*>(data_ + offset);
+}
+
 const ExportParameter* CatalogView::Parameters(const CatalogPlan& plan) const
 {
-    if (plan.argumentCount > MaximumArguments || plan.parameters % alignof(ExportParameter) ||
-        uint64_t{plan.parameters} + plan.argumentCount * sizeof(ExportParameter) > header_->bytes) return nullptr;
-    return reinterpret_cast<const ExportParameter*>(data_ + plan.parameters);
+    return PlanArray<ExportParameter>(plan.parameters, plan.argumentCount, MaximumArguments);
 }
 
 const ExportMember* CatalogView::Members(const CatalogPlan& plan) const
 {
-    if (plan.argumentCount > MaximumArguments || plan.memberCount > MaximumArguments - plan.argumentCount ||
-        plan.members % alignof(ExportMember) ||
-        uint64_t{plan.members} + plan.memberCount * sizeof(ExportMember) > header_->bytes) return nullptr;
-    return reinterpret_cast<const ExportMember*>(data_ + plan.members);
+    if (plan.argumentCount > MaximumArguments) return nullptr;
+    return PlanArray<ExportMember>(plan.members, plan.memberCount, MaximumArguments - plan.argumentCount);
 }
 
 const uint32_t* CatalogView::SuccessValues(const CatalogPlan& plan) const
 {
-    if (plan.resultSuccessCount > MaxResultSuccessCount || plan.resultSuccesses % alignof(uint32_t) ||
-        uint64_t{plan.resultSuccesses} + plan.resultSuccessCount * sizeof(uint32_t) > header_->bytes) return nullptr;
-    return reinterpret_cast<const uint32_t*>(data_ + plan.resultSuccesses);
+    return PlanArray<uint32_t>(plan.resultSuccesses, plan.resultSuccessCount, MaxResultSuccessCount);
 }
 
 bool BindApiDefinitions(const CatalogView& catalog)
 {
-    // Validate every built-in before replacing pointers into the shared capture image.
+    // Recording requires a complete calling contract for every built-in hook.
+    for (uint32_t index = 0; index < catalog.Header()->builtinCount; ++index)
+    {
+        const auto api = static_cast<Api>(index);
+        if (!RequiresBuiltinPlan(api)) continue;
+        const auto& source = catalog.Builtins()[index];
+        auto plan = catalog.BuiltinPlan(api);
+        if (!plan || sizeof(void*) == 8 && !plan->signature.supported ||
+            plan->argumentCount != source.argumentCount &&
+                (!plan->rawTailStart || plan->argumentCount > source.argumentCount) ||
+            !catalog.Parameters(*plan) || !catalog.Members(*plan))
+            return false;
+    }
+    return BindApiMetadata(catalog);
+}
+
+bool BindApiMetadata(const CatalogView& catalog)
+{
+    // Validate all display fields before publishing pointers into the new snapshot.
     for (uint32_t index = 0; index < catalog.Header()->builtinCount; ++index)
     {
         const auto& source = catalog.Builtins()[index];
-        auto module = catalog.Text(source.module), name = catalog.Text(source.name);
-        auto description = catalog.WideText(source.description);
-        auto nativeName = catalog.Text(source.nativeName);
-        if (source.id != index || source.argumentCount > MaximumArguments || !module || !name || !description ||
-            !nativeName)
-            return false;
-        auto plan = catalog.BuiltinPlan(static_cast<Api>(index));
-        if ((IsWin32Api(static_cast<Api>(index)) || IsNativeApi(static_cast<Api>(index)) ||
-            IsWin32uApi(static_cast<Api>(index))) && (!plan || sizeof(void*) == 8 && !plan->signature.supported ||
-            plan->argumentCount != source.argumentCount &&
-                (!plan->rawTailStart || plan->argumentCount > source.argumentCount) ||
-            !catalog.Parameters(*plan) || !catalog.Members(*plan)))
+        if (source.id != index || source.argumentCount > MaximumArguments || !catalog.Text(source.module) ||
+            !catalog.Text(source.name) || !catalog.WideText(source.description) || !catalog.Text(source.nativeName))
             return false;
     }
     if (!BindApiCategories(catalog)) return false;

@@ -13,6 +13,7 @@
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace Detourist
@@ -21,11 +22,12 @@ struct CatalogCache
 {
     Handle mapping;
     std::unique_ptr<void, decltype(&UnmapViewOfFile)> view{nullptr, UnmapViewOfFile};
+    std::vector<std::byte> metadata;
     std::wstring name, path;
-    std::unique_ptr<sqlite3, decltype(&sqlite3_close)> watcher{nullptr, sqlite3_close};
+    SqliteConnection watcher{nullptr, sqlite3_close};
     int version = 0;
 };
-CatalogCache CaptureCatalogs[2];
+static CatalogCache CaptureCatalogs[2];
 std::mutex CatalogGate;
 
 std::wstring ArchitectureDirectory(uint32_t pointerSize)
@@ -64,14 +66,14 @@ struct CatalogTextHash
     size_t operator()(std::string_view value) const noexcept { return std::hash<std::string_view>{}(value); }
 };
 
-int ApiCatalogDataVersion(sqlite3* database)
+static int ApiCatalogDataVersion(sqlite3* database)
 {
     Statement version(database, "PRAGMA data_version");
     if (!version.Next()) throw std::runtime_error("Cannot inspect API catalog changes.");
     return sqlite3_column_int(version.value, 0);
 }
 
-bool InvalidCaptureRule(const ExportParameter& value, uint32_t pointerSize, uint32_t interfaceCount)
+static bool InvalidCaptureRule(const ExportParameter& value, uint32_t pointerSize, uint32_t interfaceCount)
 {
     using Kind = ExportValueKind;
     if (value.extentIndex < -2 || value.extentIndex >= static_cast<int>(MaximumArguments) ||
@@ -148,13 +150,14 @@ bool InvalidCaptureRule(const ExportParameter& value, uint32_t pointerSize, uint
     }
 }
 
-void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
+void PrepareApiCatalog(CatalogUse use, uint32_t pointerSize)
 {
     if (pointerSize != 4 && pointerSize != 8)
         throw std::runtime_error("Invalid target pointer width.");
     std::lock_guard lock(CatalogGate);
     auto& catalog = CaptureCatalogs[pointerSize == 4 ? 0 : 1];
-    if (catalog.mapping && !refresh) return;
+    if ((catalog.mapping && use != CatalogUse::Refresh) || (use == CatalogUse::Metadata && !catalog.metadata.empty()))
+        return;
     wchar_t overridePath[32768];
     auto characters = pointerSize == 4 ?
         GetEnvironmentVariableW(L"DETOURIST_API_CATALOG_X86", overridePath, std::size(overridePath)) : 0;
@@ -176,15 +179,18 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
         sqlite3* database = nullptr;
         auto status = sqlite3_open_v2(Utf8(path).c_str(), &database, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
             nullptr);
-        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> owner(database, sqlite3_close);
+        SqliteConnection owner(database, sqlite3_close);
         if (status != SQLITE_OK) throw std::runtime_error("API catalog is unavailable: " +
             std::string(database ? sqlite3_errmsg(database) : "Cannot open SQLite catalog."));
         constexpr int CatalogBusyTimeoutMs = 1000;
         sqlite3_busy_timeout(database, CatalogBusyTimeoutMs);
         return owner;
     };
-    snapshot.watcher = openCatalog();
-    snapshot.version = ApiCatalogDataVersion(snapshot.watcher.get());
+    if (use != CatalogUse::Metadata)
+    {
+        snapshot.watcher = openCatalog();
+        snapshot.version = ApiCatalogDataVersion(snapshot.watcher.get());
+    }
     auto owner = openCatalog();
     auto database = owner.get();
     sqlite3_progress_handler(database, SqliteProgressInterval, QueryWork::Interrupt, nullptr);
@@ -197,28 +203,33 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
         if (QueryWork::Interrupt(nullptr)) throw std::runtime_error("Query interrupted.");
         return statement.Next();
     };
-    Statement counts(database, "SELECT (SELECT count(*) FROM builtin_apis), (SELECT count(*) FROM plans WHERE kind=0),"
-        " (SELECT count(*) FROM plans), (SELECT count(*) FROM interfaces),"
-        " (SELECT count(*) FROM interface_methods), (SELECT count(*) FROM ordinal_exports),"
-        " (SELECT user_version FROM pragma_user_version), (SELECT count(*) FROM module_aliases)");
-    Statement categoryCounts(database,
-        "SELECT (SELECT count(*) FROM categories), (SELECT count(*) FROM category_rules)");
-    if (!step(counts) || sqlite3_column_int(counts.value, 6) != ApiCatalogSchemaVersion || !step(categoryCounts))
+    Statement counts(database, "SELECT user_version,(SELECT count(*) FROM builtin_apis),"
+        "(SELECT count(*) FROM categories),(SELECT count(*) FROM category_rules),(SELECT count(*) FROM module_aliases)"
+        " FROM pragma_user_version");
+    if (!step(counts) || sqlite3_column_int(counts.value, 0) != ApiCatalogSchemaVersion)
         throw std::runtime_error("Unsupported API catalog schema.");
     CatalogHeader header{CatalogMagic, CatalogVersion};
     Statement architecture(database, "SELECT json_extract(layout,'$.size') FROM types WHERE name='SIZE_T'");
     if (!step(architecture) || sqlite3_column_int(architecture.value, 0) != static_cast<int>(pointerSize))
         throw std::runtime_error("The API catalog does not match this collector's pointer width.");
     header.pointerSize = pointerSize;
-    header.builtinCount = sqlite3_column_int(counts.value, 0);
-    header.exportCount = sqlite3_column_int(counts.value, 1);
-    header.planCount = sqlite3_column_int(counts.value, 2);
-    header.interfaceCount = sqlite3_column_int(counts.value, 3);
-    header.slotCount = sqlite3_column_int(counts.value, 4);
-    header.ordinalCount = sqlite3_column_int(counts.value, 5);
-    header.moduleAliasCount = sqlite3_column_int(counts.value, 7);
-    header.categoryCount = sqlite3_column_int(categoryCounts.value, 0);
-    header.categoryRuleCount = sqlite3_column_int(categoryCounts.value, 1);
+    header.builtinCount = sqlite3_column_int(counts.value, 1);
+    header.categoryCount = sqlite3_column_int(counts.value, 2);
+    header.categoryRuleCount = sqlite3_column_int(counts.value, 3);
+    header.moduleAliasCount = sqlite3_column_int(counts.value, 4);
+    if (use != CatalogUse::Metadata)
+    {
+        // Only recording needs capture plans, interface slots and ordinal exports.
+        Statement capture(database, "SELECT (SELECT count(*) FROM plans WHERE kind=0),(SELECT count(*) FROM plans),"
+            "(SELECT count(*) FROM interfaces),(SELECT count(*) FROM interface_methods),"
+            "(SELECT count(*) FROM ordinal_exports)");
+        if (!step(capture)) throw std::runtime_error("Missing API capture plans.");
+        header.exportCount = sqlite3_column_int(capture.value, 0);
+        header.planCount = sqlite3_column_int(capture.value, 1);
+        header.interfaceCount = sqlite3_column_int(capture.value, 2);
+        header.slotCount = sqlite3_column_int(capture.value, 3);
+        header.ordinalCount = sqlite3_column_int(capture.value, 4);
+    }
     constexpr uint32_t MaxCatalogPlans = 262144;
     constexpr uint32_t MaxCatalogSlots = 1048576;
     constexpr uint32_t MaxCatalogOrdinals = 65536;
@@ -312,7 +323,7 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
     auto literalModule = [](std::string_view value)
     {
         return value.size() > 4 && value.ends_with(".dll") &&
-            std::all_of(value.begin(), value.end(), [](unsigned char character)
+            std::ranges::all_of(value, [](unsigned char character)
         {
             return character >= 'a' && character <= 'z' || character >= '0' && character <= '9' ||
                 character == '.' || character == '_' || character == '-';
@@ -333,7 +344,7 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
         CatalogModuleAlias value{intern(alias), intern(module)};
         memcpy(image.data() + header.moduleAliasOffset + index++ * sizeof(value), &value, sizeof(value));
     }
-    if (index != header.moduleAliasCount || std::any_of(aliasTargets.begin(), aliasTargets.end(),
+    if (index != header.moduleAliasCount || std::ranges::any_of(aliasTargets,
         [&](const auto& module) { return aliasNames.contains(module); }))
         throw std::runtime_error("Invalid API module alias chain.");
     std::vector<sqlite3_int64> builtinFunctions(header.builtinCount);
@@ -358,6 +369,20 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
         if (value.id != index || value.argumentCount > MaximumArguments)
             throw std::runtime_error("Invalid built-in API identity.");
         memcpy(image.data() + header.builtinOffset + index++ * sizeof(value), &value, sizeof(value));
+    }
+
+    // Browsing uses the built-in signatures and category policy without allocating a capture mapping.
+    if (use == CatalogUse::Metadata)
+    {
+        header.bytes = static_cast<uint32_t>(image.size());
+        memcpy(image.data(), &header, sizeof(header));
+        CatalogView view;
+        if (index != header.builtinCount || !view.Open(image.data(), image.size(), pointerSize) ||
+            (pointerSize == sizeof(void*) && !BindApiMetadata(view)))
+            throw std::runtime_error("Invalid API catalog metadata or category policy.");
+        snapshot.metadata = std::move(image);
+        catalog = std::move(snapshot);
+        return;
     }
 
     // Keep ordinal labels in the shared snapshot so observers never query SQLite during tracing.
@@ -431,9 +456,13 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
     // Plans are ordered by kind, name and identity; a COM plan is named by its method alone.
     std::unordered_map<sqlite3_int64, uint32_t> planIndices;
     planIndices.reserve(header.planCount);
-    std::vector<CatalogPlan> planValues;
-    std::vector<std::tuple<int, std::string, sqlite3_int64, uint32_t>> planOrder;
-    planValues.reserve(header.planCount);
+    struct PlanOrder
+    {
+        int kind;
+        uint32_t name, nameBytes, source;
+        sqlite3_int64 identity;
+    };
+    std::vector<PlanOrder> planOrder;
     planOrder.reserve(header.planCount);
     std::unordered_map<std::string, std::pair<uint32_t, uint32_t>, CatalogTextHash, std::equal_to<>> parameterLists;
     struct ParameterExtent { uint32_t ordinal, product, prefix, offset; };
@@ -483,13 +512,14 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
     index = 0;
     while (step(plans))
     {
+        if (index >= header.planCount) throw std::runtime_error("Invalid API capture plan count.");
         CatalogPlan value{};
         auto identity = sqlite3_column_int64(plans.value, 0);
         auto kind = sqlite3_column_int(plans.value, 18);
         auto qualified = sqlite3_column_text(plans.value, 1);
         if (!qualified) throw std::runtime_error("API catalog contains missing metadata.");
-        std::string name(reinterpret_cast<const char*>(qualified), sqlite3_column_bytes(plans.value, 1));
-        if (auto scope = name.rfind("::"); kind && scope != std::string::npos) name.erase(0, scope + 2);
+        std::string_view name(reinterpret_cast<const char*>(qualified), sqlite3_column_bytes(plans.value, 1));
+        if (auto scope = name.rfind("::"); kind && scope != std::string_view::npos) name.remove_prefix(scope + 2);
         value.name = intern(name);
         value.module = text(plans.value, 2);
 
@@ -752,16 +782,32 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
             }
             value.parameters = found->second.first;
         }
-        planOrder.emplace_back(kind, std::move(name), identity, index++);
-        planValues.push_back(value);
+        memcpy(image.data() + header.planOffset + index * sizeof(value), &value, sizeof(value));
+        planOrder.push_back({kind, value.name, static_cast<uint32_t>(name.size()), index++, identity});
     }
     if (index != header.planCount) throw std::runtime_error("Incomplete API capture plans.");
-    std::sort(planOrder.begin(), planOrder.end());
+    std::ranges::sort(planOrder, {}, [&](const PlanOrder& plan)
+    {
+        return std::tuple{plan.kind, std::string_view(reinterpret_cast<const char*>(image.data() + plan.name),
+            plan.nameBytes), plan.identity, plan.source};
+    });
+
+    // Permute the plan table in place. Each cycle needs a single saved plan, even for a large catalog.
+    auto table = reinterpret_cast<CatalogPlan*>(image.data() + header.planOffset);
     for (uint32_t position = 0; position < planOrder.size(); ++position)
     {
-        planIndices.emplace(std::get<2>(planOrder[position]), position);
-        memcpy(image.data() + header.planOffset + position * sizeof(CatalogPlan),
-            &planValues[std::get<3>(planOrder[position])], sizeof(CatalogPlan));
+        planIndices.emplace(planOrder[position].identity, position);
+        if (planOrder[position].source == position) continue;
+        auto saved = table[position];
+        auto hole = position;
+        while (planOrder[hole].source != position)
+        {
+            auto source = std::exchange(planOrder[hole].source, hole);
+            table[hole] = table[source];
+            hole = source;
+        }
+        table[hole] = saved;
+        planOrder[hole].source = hole;
     }
 
     // Resolve built-in plans once; hooks only index the immutable snapshot while capturing calls.
@@ -772,36 +818,39 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
         CatalogApi value;
         memcpy(&value, image.data() + offset, sizeof(value));
         if (found != planIndices.end()) value.planIndex = found->second;
-        if ((IsWin32Api(static_cast<Api>(position)) || IsNativeApi(static_cast<Api>(position)) ||
-            IsWin32uApi(static_cast<Api>(position))) && (found == planIndices.end() ||
-            pointerSize == 8 && !planValues[std::get<3>(planOrder[found->second])].signature.supported))
+        if (RequiresBuiltinPlan(static_cast<Api>(position)) && (found == planIndices.end() ||
+            pointerSize == 8 && !table[found->second].signature.supported))
             throw std::runtime_error("Missing built-in API capture plan.");
         memcpy(image.data() + offset, &value, sizeof(value));
     }
 
-    // Materialize bounded successful status values beside their plans, outside intercepted calls.
-    Statement successes(database, "SELECT function_id,value FROM result_success_values ORDER BY function_id,value");
+    auto scalarWidth = [](int bytes) { return bytes == 1 || bytes == 2 || bytes == 4 || bytes == 8; };
     sqlite3_int64 previous = -1;
-    std::vector<uint32_t> successValues;
-    auto finishSuccesses = [&]()
+
+    // Appending variable data can move the image. Retain the offset and update a local copy.
+    auto updatePlan = [&](auto apply)
     {
         if (previous < 0) return;
-        auto position = header.planOffset + planIndices.at(previous) * sizeof(CatalogPlan);
+        const auto position = header.planOffset + planIndices.at(previous) * sizeof(CatalogPlan);
         CatalogPlan value;
         memcpy(&value, image.data() + position, sizeof(value));
+        apply(value);
+        memcpy(image.data() + position, &value, sizeof(value));
+    };
+
+    // Materialize bounded successful status values beside their plans, outside intercepted calls.
+    Statement successes(database, "SELECT function_id,value FROM result_success_values ORDER BY function_id,value");
+    std::vector<uint32_t> successValues;
+    auto finishSuccesses = [&](CatalogPlan& value)
+    {
         if (!value.signature.supported || value.signature.floatingResult ||
-            value.signature.resultBytes != 1 && value.signature.resultBytes != 2 &&
-            value.signature.resultBytes != 4 && value.signature.resultBytes != 8 ||
-            successValues.size() > MaxResultSuccessCount)
+            !scalarWidth(value.signature.resultBytes) || successValues.size() > MaxResultSuccessCount)
             throw std::runtime_error("Invalid API successful status values.");
-        auto mask = value.signature.resultBytes == 1 ? UINT64_C(0xff) :
-            value.signature.resultBytes == 2 ? UINT64_C(0xffff) : UINT64_C(0xffffffff);
-        if (std::any_of(successValues.begin(), successValues.end(),
-            [mask](auto result) { return result > mask; }))
+        const auto mask = ExportResultMask(value.signature.resultBytes);
+        if (std::ranges::any_of(successValues, [mask](auto result) { return result > mask; }))
             throw std::runtime_error("Invalid API successful status width.");
         value.resultSuccesses = append(successValues.data(), successValues.size() * sizeof(uint32_t), 4);
         value.resultSuccessCount = static_cast<uint8_t>(successValues.size());
-        memcpy(image.data() + position, &value, sizeof(value));
     };
     while (step(successes))
     {
@@ -811,7 +860,7 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
             throw std::runtime_error("Invalid API successful status identity.");
         if (function != previous)
         {
-            finishSuccesses();
+            updatePlan(finishSuccesses);
             previous = function;
             successValues.clear();
         }
@@ -819,7 +868,7 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
             throw std::runtime_error("API successful status limit exceeded.");
         successValues.push_back(static_cast<uint32_t>(result));
     }
-    finishSuccesses();
+    updatePlan(finishSuccesses);
 
     // Compile referenced structure buffers into fixed offset rules shared by all observer processes.
     Statement members(database, "SELECT m.function_id,m.ordinal,m.parameter,m.pointer_offset,m.extent_offset,m.extent_bytes,"
@@ -829,12 +878,8 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
               " ORDER BY m.function_id,m.ordinal");
     std::vector<ExportMember> memberValues;
     previous = -1;
-    auto finishMembers = [&]()
+    auto finishMembers = [&](CatalogPlan& value)
     {
-        if (previous < 0) return;
-        auto position = header.planOffset + planIndices.at(previous) * sizeof(CatalogPlan);
-        CatalogPlan value;
-        memcpy(&value, image.data() + position, sizeof(value));
         if (memberValues.size() + value.argumentCount > MaximumArguments)
             throw std::runtime_error("Too many referenced API buffers.");
         for (const auto& member : memberValues)
@@ -851,20 +896,23 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
         value.memberCount = static_cast<uint32_t>(memberValues.size());
         value.members = append(memberValues.data(), memberValues.size() * sizeof(ExportMember),
             alignof(ExportMember));
-        memcpy(image.data() + position, &value, sizeof(value));
         memberValues.clear();
+    };
+    auto memberWord = [&](int column)
+    {
+        auto field = sqlite3_column_int64(members.value, column);
+        if (field < 0 || field > UINT16_MAX) throw std::runtime_error("Invalid referenced API buffer offset.");
+        return static_cast<uint16_t>(field);
     };
     while (step(members))
     {
         auto identity = sqlite3_column_int64(members.value, 0);
-        if (identity != previous) { finishMembers(); previous = identity; }
+        if (identity != previous) { updatePlan(finishMembers); previous = identity; }
         if (sqlite3_column_int(members.value, 1) != static_cast<int>(memberValues.size()))
             throw std::runtime_error("Invalid referenced API buffer order.");
-        for (int column = 2; column <= 6; ++column)
-            if (sqlite3_column_int64(members.value, column) < 0 ||
-                sqlite3_column_int64(members.value, column) > UINT16_MAX)
-                throw std::runtime_error("Invalid referenced API buffer offset.");
-        auto width = sqlite3_column_int(members.value, 5), flags = sqlite3_column_int(members.value, 7);
+        const auto parameter = memberWord(2), pointerOffset = memberWord(3), extentOffset = memberWord(4);
+        const auto width = memberWord(5), multiplier = memberWord(6);
+        const auto flags = sqlite3_column_int(members.value, 7);
         auto ordinary = flags & ~(ExportInlineRecord | ExportIndirectRecord | ExportIndirectSelector);
         constexpr int ExportInputOutput = ExportInput | ExportOutput;
         auto terminated = ordinary >= (ExportInput | ExportTerminated) &&
@@ -872,39 +920,29 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
         if ((flags & ExportInlineRecord) &&
             (flags & (ExportOutput | ExportAdvancingBuffer | ExportReturnedBuffer | ExportIndirectRecord)))
             throw std::runtime_error("Invalid inline API buffer direction.");
-        if (terminated ? width != 0 || sqlite3_column_int(members.value, 4) != 0 :
-            (width != 1 && width != 2 && width != 4 && width != 8) || ordinary < ExportInput ||
+        if (terminated ? width != 0 || extentOffset != 0 :
+            !scalarWidth(width) || ordinary < ExportInput ||
                 (ordinary > ExportInputOutput && ordinary != (ExportOutput | ExportReturnedBuffer) &&
                     ordinary != (ExportOutput | ExportAdvancingBuffer) &&
                     !(ordinary == (ExportInputOutput | ExportReturnedBuffer) && (flags & ExportIndirectRecord))))
             throw std::runtime_error("Invalid referenced API buffer extent.");
-        ExportMember value{static_cast<uint16_t>(sqlite3_column_int(members.value, 2)),
-            static_cast<uint16_t>(sqlite3_column_int(members.value, 3)),
-            static_cast<uint16_t>(sqlite3_column_int(members.value, 4)),
-            static_cast<uint16_t>(sqlite3_column_int(members.value, 6)),
-            static_cast<uint8_t>(sqlite3_column_int(members.value, 5)),
-            static_cast<uint8_t>(sqlite3_column_int(members.value, 7)),
-            static_cast<uint16_t>(sqlite3_column_int(members.value, 8)),
-            static_cast<uint8_t>(sqlite3_column_int(members.value, 9)),
-            static_cast<uint8_t>(sqlite3_column_int(members.value, 10)), 0,
-            static_cast<uint32_t>(sqlite3_column_int64(members.value, 11))};
         auto productOffset = sqlite3_column_int64(members.value, 8);
         auto productBytes = sqlite3_column_int(members.value, 9);
         auto conditionIndex = sqlite3_column_int(members.value, 10);
         auto conditionMask = sqlite3_column_int64(members.value, 11);
         if ((flags & ExportIndirectSelector) && (!conditionIndex || (flags & ExportInput)))
             throw std::runtime_error("Invalid referenced API selector.");
-        if (productOffset < 0 || productOffset > UINT16_MAX ||
-            (productBytes != 0 && productBytes != 1 && productBytes != 2 && productBytes != 4 &&
-                productBytes != 8) ||
+        if (productOffset < 0 || productOffset > UINT16_MAX || (productBytes && !scalarWidth(productBytes)) ||
             !productBytes && productOffset || conditionIndex < 0 || conditionIndex > MaximumArguments ||
             conditionMask < 0 || conditionMask > UINT32_MAX || bool(conditionIndex) != bool(conditionMask))
             throw std::runtime_error("Invalid referenced API product or condition.");
-        if (!value.multiplier || terminated && (value.multiplier > 2 || productBytes))
+        if (!multiplier || terminated && (multiplier > 2 || productBytes))
             throw std::runtime_error("Invalid referenced API buffer extent.");
-        memberValues.push_back(value);
+        memberValues.push_back({parameter, pointerOffset, extentOffset, multiplier, static_cast<uint8_t>(width),
+            static_cast<uint8_t>(flags), static_cast<uint16_t>(productOffset), static_cast<uint8_t>(productBytes),
+            static_cast<uint8_t>(conditionIndex), 0, static_cast<uint32_t>(conditionMask)});
     }
-    finishMembers();
+    updatePlan(finishMembers);
     Statement methods(database, "SELECT m.interface_id,m.slot,m.function_id FROM interface_methods m"
         " JOIN interfaces i ON i.id=m.interface_id ORDER BY i.iid,m.slot");
     index = 0;
@@ -942,7 +980,7 @@ void PrepareApiCatalog(bool refresh, uint32_t pointerSize)
 
 const std::wstring& CaptureCatalogName(uint32_t pointerSize)
 {
-    PrepareApiCatalog(false, pointerSize);
+    PrepareApiCatalog(CatalogUse::Capture, pointerSize);
     return CaptureCatalogs[pointerSize == 4 ? 0 : 1].name;
 }
 }
