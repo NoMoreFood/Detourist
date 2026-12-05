@@ -71,7 +71,7 @@ public partial class MainWindow
     private const int RecentFilterLimit = 12;
     private const int SearchSuggestionLimit = 8;
     private readonly DispatcherTimer findTimer = new() { Interval = TimeSpan.FromMilliseconds(Protocol.UiDebounceMs) };
-    private readonly DispatcherTimer timelineTimer = new() { Interval = TimeSpan.FromMilliseconds(TimelineDebounceMs) };
+    private readonly DispatcherTimer timelineTimer = new();
     private string[] apiNames = [];
     private string findError = "";
     private string summaryText = "";
@@ -81,23 +81,36 @@ public partial class MainWindow
     private bool summarizing;
     private bool exporting;
     private bool cancelExport;
-    private DateTime nextTimeline;
+    private long nextTimeline;
     private DateTime nextSummary;
     private CallItem? compared;
 
-    private void ResetTools()
+    private void ClearFindResults()
     {
-        ++findGeneration;
         foundView?.Dispose();
         foundView = null;
-        findError = summaryText = FindStatus.Text = "";
-        nextSummary = DateTime.MinValue;
         FindNextButton.IsEnabled = FindPreviousButton.IsEnabled = false;
-        SummaryCheck.IsChecked = FromAppCheck.IsChecked = false;
+    }
+
+    private void ResetViewResults()
+    {
+        ++findGeneration;
+        ClearFindResults();
+        FindStatus.Text = "";
         SummaryGrid.ItemsSource = null;
+        summaryText = "";
+        nextSummary = DateTime.MinValue;
+        timelineTimer.Stop();
+        Timeline.Update([], [], 0, 0);
+    }
+
+    private void ResetTools()
+    {
+        ResetViewResults();
+        findError = "";
+        SummaryCheck.IsChecked = FromAppCheck.IsChecked = false;
         SummaryGrid.Visibility = TimelinePanel.Visibility = Visibility.Collapsed;
         CallsGrid.Visibility = Visibility.Visible;
-        Timeline.Update([], [], 0, 0);
         SuggestPopup.IsOpen = false;
         compared = null;
         CallItem.Reference = modules = 0;
@@ -148,7 +161,12 @@ public partial class MainWindow
         ApiSearch.Text = string.Join(' ', terms);
     }
 
-    private static string ExactApi(string name) => name.Contains(' ') ? $"\"={name}\"" : "=" + name;
+    private static string ExactApi(string name, string module = "")
+    {
+        var prefix = Path.GetFileNameWithoutExtension(module);
+        var term = prefix.Length == 0 ? "=" + name : $"{prefix}!={name}";
+        return term.IndexOfAny([' ', '\t']) >= 0 ? $"\"{term}\"" : term;
+    }
 
     private void FromAppChanged(object sender, RoutedEventArgs e)
     {
@@ -205,11 +223,22 @@ public partial class MainWindow
         // Matches are counted and stepped through in a second view that adds the find text to the display filters.
         findTimer.Stop();
         var generation = ++findGeneration;
-        foundView?.Dispose();
-        foundView = null;
-        FindNextButton.IsEnabled = FindPreviousButton.IsEnabled = false;
         try
         {
+            // Reuse a time-ordered name search. Keyed filters can bind to processes or calls as they appear.
+            if (!mark && foundView is { Complete: true } current && Order != "slowest" &&
+                !ApiSearch.Text.Contains(':') && !FindText.Text.Contains(':'))
+            {
+                var next = await current.Advance(metadata: false);
+                if (generation != findGeneration || closing) return;
+                if (!next.Flag("stale"))
+                {
+                    ShowMatches(next.Number("count"));
+                    return;
+                }
+            }
+
+            ClearFindResults();
             if (mark) await ApplyMarks(true);
             if (generation != findGeneration) return;
             var text = FindBar.Visibility == Visibility.Visible ? FindText.Text.Trim() : "";
@@ -218,6 +247,7 @@ public partial class MainWindow
             if (client is null || view == 0 || !viewComplete || text.Length == 0 || findError.Length > 0) return;
             var request = ViewRequest();
             request["filter"] = (ApiSearch.Text + " " + text).Trim();
+            request["includeMetadata"] = false;
             var owner = foundView = new CallView(client);
             var state = await owner.Open(request);
             while (!state.Flag("complete") && generation == findGeneration && !closing)
@@ -235,6 +265,7 @@ public partial class MainWindow
         catch (IOException error)
         {
             if (generation != findGeneration) return;
+            ClearFindResults();
             FindStatus.Foreground = (Brush)FindResource("DangerBrush");
             FindStatus.Text = error.Message;
         }
@@ -333,18 +364,36 @@ public partial class MainWindow
     private void TimelineResized(object sender, SizeChangedEventArgs e)
     {
         timelineTimer.Stop();
+        timelineTimer.Interval = TimeSpan.FromMilliseconds(TimelineDebounceMs);
         timelineTimer.Start();
     }
 
-    private async Task RefreshTimeline()
+    private async Task RefreshTimeline(bool throttle = false)
     {
         // The strip follows the listed calls; a ranking by duration has no time order to draw.
-        timelineTimer.Stop();
         var shown = settings.Timeline && view != 0 && Order != "slowest" && SummaryCheck.IsChecked != true &&
             calls.Count > 0;
         TimelinePanel.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
-        if (!shown || activeView is not { } owner) return;
-        nextTimeline = DateTime.UtcNow.AddSeconds(1);
+        if (!shown || activeView is not { } owner)
+        {
+            timelineTimer.Stop();
+            if (Timeline.HasData) Timeline.Update([], [], 0, 0);
+            return;
+        }
+
+        // Keep the current strip visible and schedule the last update even if capture becomes idle.
+        var now = Environment.TickCount64;
+        if (throttle && Timeline.HasData && now < nextTimeline)
+        {
+            if (!timelineTimer.IsEnabled)
+            {
+                timelineTimer.Interval = TimeSpan.FromMilliseconds(nextTimeline - now);
+                timelineTimer.Start();
+            }
+            return;
+        }
+        timelineTimer.Stop();
+        nextTimeline = now + 1000;
         var generation = viewGeneration;
         var width = Timeline.ActualWidth > 0 ? Timeline.ActualWidth : CallsGrid.ActualWidth - 12;
         try
@@ -437,16 +486,17 @@ public partial class MainWindow
             var rows = items.Select(item => SummaryItem.FromJson(item, listed)).OrderByDescending(item => item.Calls)
                 .ToList();
 
-            // A refreshed summary keeps the chosen ordering and row.
+            // A refreshed summary keeps the sort order and selected APIs as their counts change.
             var sorting = SummaryGrid.Items.SortDescriptions.ToArray();
             var directions = SummaryGrid.Columns.Select(column => column.SortDirection).ToArray();
-            var chosen = SummaryGrid.SelectedItem as SummaryItem;
+            var chosen = SummaryGrid.SelectedItems.Cast<SummaryItem>()
+                .Select(row => (row.Module, row.Name)).ToHashSet();
             SummaryGrid.ItemsSource = rows;
             foreach (var description in sorting) SummaryGrid.Items.SortDescriptions.Add(description);
             for (var index = 0; index < directions.Length; ++index)
                 SummaryGrid.Columns[index].SortDirection = directions[index];
-            SummaryGrid.SelectedItem = rows.FirstOrDefault(row => row.Module == chosen?.Module &&
-                row.Name == chosen.Name);
+            foreach (var row in rows)
+                if (chosen.Contains((row.Module, row.Name))) SummaryGrid.SelectedItems.Add(row);
             summaryText = $"{rows.Count:N0} {(rows.Count == 1 ? "API" : "APIs")} · {listed:N0} calls";
             nextSummary = DateTime.UtcNow.AddSeconds(3);
         }
@@ -461,7 +511,8 @@ public partial class MainWindow
     private void SummarySorting(object sender, DataGridSortingEventArgs e)
     {
         // Numeric columns rank their largest values first on the first click.
-        if (e.Column.SortDirection is not null || e.Column.SortMemberPath is "Function" or "Category") return;
+        if (e.Column.SortDirection is not null ||
+            e.Column.SortMemberPath is nameof(SummaryItem.Function) or nameof(SummaryItem.Category)) return;
         e.Handled = true;
         foreach (var column in SummaryGrid.Columns) column.SortDirection = null;
         SummaryGrid.Items.SortDescriptions.Clear();
@@ -469,28 +520,31 @@ public partial class MainWindow
         e.Column.SortDirection = ListSortDirection.Descending;
     }
 
-    private void ShowSummaryApi(bool hide)
+    // Snapshot the selection in display order for commands that can outlive a summary refresh.
+    private SummaryItem[] SelectedSummaryRows() => [.. SummaryGrid.Items.Cast<SummaryItem>()
+        .Intersect(SummaryGrid.SelectedItems.Cast<SummaryItem>())];
+
+    private void FilterSummary(SummaryItem[] rows, bool hide)
     {
-        // Narrowing to one API returns to its calls; hiding one keeps the summary open.
-        if (SummaryGrid.SelectedItem is not SummaryItem item) return;
-        var module = Path.GetFileNameWithoutExtension(item.Module);
-        var term = (module.Length > 0 && !module.Contains(' ') ? module + "!=" : "=") + item.Name;
-        if (term.Contains(' ')) term = $"\"{term}\"";
+        // Match any selected API within the current display filter.
+        if (rows.Length == 0) return;
+        var term = string.Join('|', rows.Select(row => ExactApi(row.Name, row.Module)));
         ApiSearch.Text = (ApiSearch.Text.Trim() + (hide ? " -" : " ") + term).Trim();
         if (!hide) SummaryCheck.IsChecked = false;
     }
 
     private void SummaryActivated(object sender, MouseButtonEventArgs e)
     {
-        if (e.OriginalSource is DependencyObject source &&
-            ItemsControl.ContainerFromElement(SummaryGrid, source) is DataGridRow) ShowSummaryApi(false);
+        if (e.ChangedButton == MouseButton.Left && e.OriginalSource is DependencyObject source &&
+            ItemsControl.ContainerFromElement(SummaryGrid, source) is DataGridRow)
+            FilterSummary(SelectedSummaryRows(), false);
     }
 
     private void SummaryKeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key != Key.Enter) return;
         e.Handled = true;
-        ShowSummaryApi(false);
+        FilterSummary(SelectedSummaryRows(), false);
     }
 
     private static ContextMenu ToolbarMenu(FrameworkElement target) =>
@@ -507,8 +561,9 @@ public partial class MainWindow
 
     private void SummaryContextOpening(object sender, ContextMenuEventArgs e)
     {
-        ToolWindow.SelectContextRow(sender, e);
-        if (SummaryGrid.SelectedItem is not SummaryItem item)
+        if (e.CursorLeft >= 0) ToolWindow.SelectContextRow(sender, e);
+        var rows = SelectedSummaryRows();
+        if (rows.Length == 0)
         {
             e.Handled = true;
             return;
@@ -518,10 +573,12 @@ public partial class MainWindow
             row.TotalMs.ToString("F1", CultureInfo.InvariantCulture),
             row.AverageUs.ToString("F1", CultureInfo.InvariantCulture),
             row.LongestUs.ToString("F1", CultureInfo.InvariantCulture), row.Category);
-        AddMenuItem(menu, $"Show Only API: {item.Name}", () => ShowSummaryApi(false));
-        AddMenuItem(menu, $"Hide API: {item.Name}", () => ShowSummaryApi(true));
+        var target = rows.Length == 1 ? $"API: {rows[0].Name}" : $"{rows.Length:N0} APIs";
+        AddMenuItem(menu, $"Show Only {target}", () => FilterSummary(rows, false));
+        AddMenuItem(menu, $"Hide {target}", () => FilterSummary(rows, true));
         menu.Items.Add(new Separator());
-        AddMenuItem(menu, "Copy Row", () => Copy(Line(item)));
+        AddMenuItem(menu, rows.Length == 1 ? "Copy Row" : "Copy Selected Rows", () =>
+            Copy(string.Join('\n', rows.Select(Line))));
         AddMenuItem(menu, "Copy All Rows", () => Copy("Function\tCalls\tFailed\tTotal (ms)\tAverage (us)\tLongest (us)\tCategory\n" +
             string.Join('\n', SummaryGrid.Items.OfType<SummaryItem>().Select(Line))));
         SummaryGrid.ContextMenu = menu;
@@ -543,7 +600,7 @@ public partial class MainWindow
     {
         // The listed calls are written in list order; rows are read in batches so the window stays responsive.
         if (activeView is not { Id: not 0 } owner || exporting) return;
-        using var pinned = owner.Pin();
+        var capturing = live;
         var revision = owner.Revision;
         var json = path.EndsWith(".json", StringComparison.OrdinalIgnoreCase);
         var (generation, count, written) = (viewGeneration, calls.Count, 0);
@@ -551,6 +608,7 @@ public partial class MainWindow
         cancelExport = false;
         try
         {
+            using var pinned = owner.Pin();
             var complete = await ExportFile.Write(path, !json, async writer =>
             {
                 await writer.WriteLineAsync(json ? "[" : "Time,Elapsed (s),PID,TID,Call ID,Depth,Module,Function," +
@@ -594,6 +652,11 @@ public partial class MainWindow
             ShowError(error.Message);
         }
         finally { exporting = false; }
+
+        // Catch up after releasing the snapshot, even if the last status poll arrived during the export.
+        if (!capturing || closing || generation != viewGeneration) return;
+        if (live) records = -1;
+        else await RefreshCaptureView(() => Advance(true));
     }
 
     private async Task Compare(CallItem first, CallItem second)
@@ -765,7 +828,7 @@ public partial class MainWindow
     private ContextMenu CreateCallMenu(CallItem call)
     {
         // Capture exclusions match names across tracing engines, modules and followed processes.
-        var name = call.Name.EndsWith(" [syscall]", StringComparison.Ordinal) ? call.Name[..^10] : call.Name;
+        var name = ApiMetadata.WithoutSyscallSuffix(call.Name);
         var menu = new ContextMenu();
         // Display filters narrow the list without changing what is recorded.
         var exact = ExactApi(call.Name);
@@ -828,7 +891,7 @@ public partial class MainWindow
         var api = AddMenuItem(menu, $"Exclude API: {name}", async () => await ApplyCaptureExclusion(name, null),
             !settings.ExcludedApis.Contains(name, StringComparer.Ordinal),
             "Stop recording this API name in every process and module. Existing calls are retained.");
-        if (call.Name.EndsWith(" [syscall]", StringComparison.Ordinal))
+        if (name != call.Name)
             AddMenuItem(menu, "Exclude Syscall Events", async () => await ApplyCaptureExclusion(call.Name, null),
                 api.IsEnabled && !settings.ExcludedApis.Contains(call.Name, StringComparer.Ordinal),
                 "Stop recording this syscall's events. API calls and existing events are retained.");

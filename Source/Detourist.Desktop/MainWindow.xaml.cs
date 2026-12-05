@@ -19,6 +19,9 @@ public partial class MainWindow : Window
     private const int RecentTargetLimit = 8;
     private const int RecentTraceLimit = 10;
     private const int LoadWaitDelayMs = 15;
+    private static readonly FilterItem allProcesses = new(0, "All processes");
+    private static readonly FilterItem allThreads = new(0, "All threads");
+    private static readonly FilterItem allCategories = new(0, "All categories");
     private readonly DispatcherTimer pollTimer = new() { Interval = TimeSpan.FromMilliseconds(Protocol.UiDebounceMs) };
     private readonly DispatcherTimer searchTimer = new() { Interval = TimeSpan.FromMilliseconds(Protocol.UiDebounceMs) };
     private readonly CaptureSettings settings = CaptureSettings.Load();
@@ -64,9 +67,9 @@ public partial class MainWindow : Window
         InitializeComponent();
         RestoreLayout();
         updating = true;
-        ProcessCombo.ItemsSource = new[] { new FilterItem(0, "All processes") };
-        ThreadCombo.ItemsSource = new[] { new FilterItem(0, "All threads") };
-        CategoryCombo.ItemsSource = new[] { new FilterItem(0, "All categories") };
+        ProcessCombo.ItemsSource = new[] { allProcesses };
+        ThreadCombo.ItemsSource = new[] { allThreads };
+        CategoryCombo.ItemsSource = new[] { allCategories };
         OrderCombo.ItemsSource = new[]
         {
             new FilterItem(0, "Newest first"), new FilterItem(1, "Oldest first"), new FilterItem(2, "Slowest first")
@@ -166,7 +169,7 @@ public partial class MainWindow : Window
                 ulong.Parse(hello.Text("allCategories"), CultureInfo.InvariantCulture));
             updating = true;
             SetFilterItems(CategoryCombo, categories.OrderBy(item => item.Name).Select(item =>
-                new FilterItem(item.Id + 1, item.Name)).Prepend(new(0, "All categories")));
+                new FilterItem(item.Id + 1, item.Name)).Prepend(allCategories));
             updating = false;
             coverageNote = hello.Text("coverage",
                 "Broad coverage discovers APIs at runtime. Universal coverage is incomplete.");
@@ -280,6 +283,9 @@ public partial class MainWindow : Window
         if (client is null || busy || live) return;
         await Run(async () =>
         {
+            // Resolve user paths before handing them to a collector with its own working directory.
+            executable = Path.GetFullPath(executable);
+            if (workingDirectory.Length > 0) workingDirectory = Path.GetFullPath(workingDirectory);
             var request = await PrepareCapture(CollectorClient.ExecutablePointerSize(executable), executable);
             request["executable"] = executable;
             request["arguments"] = arguments;
@@ -289,12 +295,15 @@ public partial class MainWindow : Window
             live = true;
             settings.RecentTargets = CaptureSettings.Recent(settings.RecentTargets,
                 new(executable, arguments, workingDirectory, expectedExitCodes), RecentTargetLimit);
-            settings.RecentTraces = CaptureSettings.Recent(settings.RecentTraces, database, RecentTraceLimit);
+            RememberTrace();
             settings.Save();
             StateText.Text = "STARTING CAPTURE";
             StatusText.Text = "Preparing the target and installing capture hooks…";
         });
     }
+
+    private void RememberTrace() =>
+        settings.RecentTraces = CaptureSettings.Recent(settings.RecentTraces, database, RecentTraceLimit);
 
     private async Task<Dictionary<string, object>> PrepareCapture(int pointerSize, string target)
     {
@@ -323,7 +332,7 @@ public partial class MainWindow : Window
             request["pid"] = process.Pid;
             await client.Send("attach", request);
             live = true;
-            settings.RecentTraces = CaptureSettings.Recent(settings.RecentTraces, database, RecentTraceLimit);
+            RememberTrace();
             StateText.Text = "ATTACHING";
             StatusText.Text = "Attaching to the selected process…";
         });
@@ -385,11 +394,11 @@ public partial class MainWindow : Window
     private string NewDatabase(string name)
     {
         // Captures are named after their target and start time in the trace folder.
-        Directory.CreateDirectory(settings.TraceDirectory);
+        var directory = Directory.CreateDirectory(settings.TraceDirectory).FullName;
         var stem = string.Concat(Path.GetFileNameWithoutExtension(name).Select(character =>
             Path.GetInvalidFileNameChars().Contains(character) ? '_' : character)) + $"-{DateTime.Now:yyyyMMdd-HHmmss}";
-        var path = Path.Combine(settings.TraceDirectory, stem + ".db");
-        for (var copy = 2; File.Exists(path); ++copy) path = Path.Combine(settings.TraceDirectory, $"{stem}-{copy}.db");
+        var path = Path.Combine(directory, stem + ".db");
+        for (var copy = 2; File.Exists(path); ++copy) path = Path.Combine(directory, $"{stem}-{copy}.db");
         return path;
     }
 
@@ -406,7 +415,7 @@ public partial class MainWindow : Window
     private async Task LoadTrace(string path)
     {
         await SelectCollector(client?.PointerSize ?? 8);
-        ResetSession(path, Path.GetFileName(path));
+        ResetSession(Path.GetFullPath(path), Path.GetFileName(path));
         loadingSavedTrace = true;
         StatusText.Text = "Loading trace…";
         StateText.Text = "SAVED TRACE";
@@ -421,6 +430,7 @@ public partial class MainWindow : Window
         ++viewGeneration;
         activeView?.Dispose();
         activeView = null;
+        advanceWhenIndexed = false;
         database = path;
         loadingSavedTrace = false;
         filterError = "";
@@ -444,8 +454,8 @@ public partial class MainWindow : Window
         CoverageText.ToolTip = coverageNote;
         CoverageButton.Visibility = Visibility.Collapsed;
         updating = true;
-        ProcessCombo.ItemsSource = new[] { new FilterItem(0, "All processes") };
-        ThreadCombo.ItemsSource = new[] { new FilterItem(0, "All threads") };
+        ProcessCombo.ItemsSource = new[] { allProcesses };
+        ThreadCombo.ItemsSource = new[] { allThreads };
         ProcessCombo.SelectedIndex = ThreadCombo.SelectedIndex = 0;
         CategoryCombo.SelectedIndex = 0;
         if (OrderCombo.SelectedIndex == 2) OrderCombo.SelectedIndex = 0;
@@ -605,15 +615,7 @@ public partial class MainWindow : Window
         activeView?.Dispose();
         var owner = activeView = new CallView(client);
         owner.Published += update => { if (activeView == owner) ApplyView(update); };
-        ++findGeneration;
-        foundView?.Dispose();
-        foundView = null;
-        FindStatus.Text = "";
-        FindNextButton.IsEnabled = FindPreviousButton.IsEnabled = false;
-        SummaryGrid.ItemsSource = null;
-        summaryText = "";
-        nextSummary = DateTime.MinValue;
-        Timeline.Update([], [], 0, 0);
+        ResetViewResults();
         filterError = "";
         calls.Resize(0, false);
         UpdateResults();
@@ -650,7 +652,7 @@ public partial class MainWindow : Window
             // Only the view that finishes opening the saved trace publishes its status and recent entry.
             if (!loadingSavedTrace || generation != viewGeneration || closing) return;
             loadingSavedTrace = false;
-            settings.RecentTraces = CaptureSettings.Recent(settings.RecentTraces, database, RecentTraceLimit);
+            RememberTrace();
             if (traceSkippedChildren > 0)
             {
                 StateText.Text = "PARTIAL CAPTURE";
@@ -701,11 +703,6 @@ public partial class MainWindow : Window
         {
             calls.Resize(activeView!.Count, update.Keep, update.Blocks);
             if (!update.Keep && update.Blocks is not null) callScroll?.ScrollToVerticalOffset(update.First);
-            if (update.Changed)
-            {
-                Timeline.Update([], [], 0, 0);
-                nextTimeline = DateTime.MinValue;
-            }
         }
         finally { updating = false; }
         UpdateResults();
@@ -731,12 +728,14 @@ public partial class MainWindow : Window
                 CallsText.Text = totalCalls.ToString("N0");
                 ProcessesText.Text = targets.Length.ToString("N0");
             }
-            traceThreads = [.. state.Items("threads").Select(thread =>
-                new FilterItem(thread.Number("tid"), "", thread.Number("target")))];
+            var threadsChanged = state.TryGetProperty("threads", out var threads);
+            if (threadsChanged)
+                traceThreads = [.. threads.EnumerateArray().Select(thread =>
+                    new FilterItem(thread.Number("tid"), "", thread.Number("target")))];
             traceDiagnostics = [.. state.Items("diagnostics").Select(item =>
                 new TraceDiagnostic(item.Number("target"), item.Text("message")))];
             traceSkippedChildren = state.Number("skippedChildren");
-            UpdateTargets(targets);
+            UpdateTargets(targets, threadsChanged || targetCoverage.Length != targets.Length);
         }
         finally
         {
@@ -747,7 +746,7 @@ public partial class MainWindow : Window
     private async Task Advance(bool finished)
     {
         // A frozen or slowest-first view keeps its calls in place; finished captures reopen slowest-first once.
-        if (activeView is not { } owner) return;
+        if (activeView is not { IsPinned: false } owner) return;
         if (finished && Order == "slowest")
         {
             await OpenView();
@@ -760,7 +759,8 @@ public partial class MainWindow : Window
         var refreshDetails = selected is { IsPending: true };
         var (first, last) = VisibleRange();
         var state = await owner.Advance(extend, first: first, last: last,
-            following: Following, newest: Order == "newest");
+            following: Following, newest: Order == "newest",
+            knownThreads: live && !finished ? traceThreads.Length : null);
         if (generation != viewGeneration) return;
         if (state.Flag("stale"))
         {
@@ -773,7 +773,7 @@ public partial class MainWindow : Window
         if (state.Number("revision") != revision || finished)
         {
             if (FindBar.Visibility == Visibility.Visible && !findTimer.IsEnabled) await RefreshFind(false);
-            if (DateTime.UtcNow >= nextTimeline) await RefreshTimeline();
+            await RefreshTimeline(throttle: !finished);
         }
         if (finished) nextSummary = DateTime.MinValue;
         await RefreshSummary();
@@ -923,13 +923,13 @@ public partial class MainWindow : Window
             "Installed hooks are independent of capture filters.\n" + coverageNote;
     }
 
-    private void UpdateTargets(JsonElement[] targets)
+    private void UpdateTargets(JsonElement[] targets, bool refreshThreads)
     {
         targetCoverage = targets.Select(TargetCoverage.FromJson).ToArray();
         var processItems = targets.Select(target => new FilterItem(target.Number("id"),
             $"{Path.GetFileName(target.Text("image"))} · {target.Number("pid")} · {target.Text("state")}"));
-        SetFilterItems(ProcessCombo, processItems.Prepend(new(0, "All processes")));
-        UpdateThreads();
+        SetFilterItems(ProcessCombo, processItems.Prepend(allProcesses));
+        if (refreshThreads) UpdateThreads();
         UpdateCoverage();
     }
 
@@ -941,7 +941,7 @@ public partial class MainWindow : Window
         SetFilterItems(ThreadCombo, traceThreads.Where(thread => process == 0 || thread.Target == process)
             .Select(thread => new FilterItem(thread.Id, $"Thread {thread.Id}" + (process == 0 && pids.Count > 1 ?
                 $" · PID {pids.GetValueOrDefault(thread.Target)}" : ""), thread.Target))
-            .Prepend(new(0, "All threads")));
+            .Prepend(allThreads));
     }
 
     private void ShowCoverage(object sender, RoutedEventArgs e)
@@ -965,12 +965,6 @@ public partial class MainWindow : Window
             updating = false;
             UpdateCoverage();
         }
-        await RefreshView();
-    }
-
-    private async void OrderChanged(object sender, SelectionChangedEventArgs e)
-    {
-        if (updating || !IsLoaded) return;
         await RefreshView();
     }
 
@@ -1087,6 +1081,9 @@ public partial class MainWindow : Window
         call.Flags = result.Number("flags", call.Flags);
         call.Error = result.Number("error", call.Error);
         call.DescribeFailure(result);
+
+        // Mixed-process traces can use different signatures for the same API.
+        using var architecture = ApiMetadata.UsePointerSize((int)result.Number("pointerSize", 8));
         var signature = ApiMetadata.Function(call.Name, call.Module, result.Text("parameters"));
         DetailSignature.Text = signature is null ? result.Text("parameters") :
             $"{signature.Result} {call.Name}({string.Join(", ", signature.Parameters.Select(

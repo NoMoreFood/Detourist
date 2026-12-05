@@ -47,18 +47,21 @@ public static class ApiMetadata
         if (changed) ++Revision;
     }
 
+    internal static string WithoutSyscallSuffix(string name)
+    {
+        const string suffix = " [syscall]";
+        return name.EndsWith(suffix, StringComparison.Ordinal) ? name[..^suffix.Length] : name;
+    }
+
     public static ApiSignature? Function(string name, string module, string description = "")
     {
-        if (name.EndsWith(" [syscall]", StringComparison.Ordinal)) name = name[..^10];
+        name = WithoutSyscallSuffix(name);
         if (name.StartsWith("TlsCallback #", StringComparison.Ordinal)) name = "TlsCallback";
         if (name.StartsWith("Zw", StringComparison.Ordinal)) name = "Nt" + name[2..];
         module = Path.GetFileName(module).ToLowerInvariant();
         if (module == "com" && description.IndexOf(" * instance", StringComparison.Ordinal) is > 0 and var receiver)
             name = description[..receiver] + "::" + name[(name.LastIndexOf("::", StringComparison.Ordinal) + 2)..];
-        var crt = module is "ucrtbase.dll" or "ntdll.dll" || module.StartsWith("msvcr", StringComparison.Ordinal) ||
-            module.StartsWith("vcruntime", StringComparison.Ordinal) ||
-            module.StartsWith("api-ms-win-crt-", StringComparison.Ordinal);
-        if (crt && name.StartsWith("_o_", StringComparison.Ordinal)) name = name[3..];
+        if (IsCrtModule(module) && name.StartsWith("_o_", StringComparison.Ordinal)) name = name[3..];
         return Definitions.Function(name, module, module == "com" ? description : "");
     }
 
@@ -99,6 +102,11 @@ public static class ApiMetadata
     [DllImport("kernel32.dll", EntryPoint = "GetModuleHandleW", CharSet = CharSet.Unicode)]
     private static extern nint GetModuleHandle(string name);
 
+    private static bool IsCrtModule(string module) => module is "ucrtbase.dll" or "ntdll.dll" ||
+        module.StartsWith("msvcr", StringComparison.Ordinal) ||
+        module.StartsWith("vcruntime", StringComparison.Ordinal) ||
+        module.StartsWith("api-ms-win-crt-", StringComparison.Ordinal);
+
     internal static bool MatchesModule(string origin, string module, string name)
     {
         // Module families match the same literal prefix and suffix used by the capture engines.
@@ -106,11 +114,9 @@ public static class ApiMetadata
         var family = wildcard >= 0 && module.Length >= origin.Length - 1 &&
             module.StartsWith(origin[..wildcard], StringComparison.OrdinalIgnoreCase) &&
             module.EndsWith(origin[(wildcard + 1)..], StringComparison.OrdinalIgnoreCase);
-        var crt = module is "ucrtbase.dll" or "ntdll.dll" || module.StartsWith("msvcr", StringComparison.Ordinal) ||
-            module.StartsWith("vcruntime", StringComparison.Ordinal) ||
-            module.StartsWith("api-ms-win-crt-", StringComparison.Ordinal);
         return origin.Length == 0 || origin == "$image" ||
-            origin == "$crt" && crt || family || origin.Equals(module, StringComparison.OrdinalIgnoreCase) ||
+            origin == "$crt" && IsCrtModule(module) || family ||
+            origin.Equals(module, StringComparison.OrdinalIgnoreCase) ||
             (module == "kernelbase.dll" || module.StartsWith("api-ms-win-core-", StringComparison.Ordinal)) &&
                 origin is "kernel32.dll" or "advapi32.dll" ||
             module == "sechost.dll" && origin == "advapi32.dll" ||

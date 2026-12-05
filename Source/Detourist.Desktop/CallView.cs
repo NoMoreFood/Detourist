@@ -6,8 +6,7 @@ namespace Detourist.Desktop;
 // Owns one collector snapshot and serializes changes before publishing its count, rows and revision together.
 public sealed class CallView(CollectorClient client) : IDisposable
 {
-    public sealed record Update(JsonElement State, bool Keep, Dictionary<int, JsonElement[]>? Blocks, int First,
-        bool Changed);
+    public sealed record Update(JsonElement State, bool Keep, Dictionary<int, JsonElement[]>? Blocks, int First);
     private readonly SemaphoreSlim gate = new(1, 1);
     private readonly CancellationTokenSource lifetime = new();
     private JsonElement state;
@@ -18,6 +17,7 @@ public sealed class CallView(CollectorClient client) : IDisposable
     public long Revision => disposed ? 0 : state.Number("revision");
     public int Count => (int)Math.Min(state.Number("count"), int.MaxValue);
     public long Scanned => state.Number("scanned");
+    public bool IsPinned => pins > 0;
     public bool Complete => !disposed && state.Flag("complete");
     public bool IsCurrent(JsonElement response) => !disposed && response.Number("view") == Id &&
         response.Number("revision") == Revision && !response.Flag("stale");
@@ -25,12 +25,15 @@ public sealed class CallView(CollectorClient client) : IDisposable
     public Task<JsonElement> Open(Dictionary<string, object> request) => Advance(request: request);
 
     public Task<JsonElement> Advance(bool extend = true, bool metadata = true, int first = 0, int last = -1,
-        bool following = false, bool newest = false, Dictionary<string, object>? request = null) => Run(async () =>
+        bool following = false, bool newest = false, Dictionary<string, object>? request = null,
+        int? knownThreads = null) => Run(async () =>
     {
-        if (pins > 0 && Id != 0) return state;
+        if (IsPinned && Id != 0) return state;
         var previous = Count;
         var revision = Revision;
-        var next = await Send("view", request ?? new() { ["extend"] = extend, ["includeMetadata"] = metadata });
+        request ??= new() { ["extend"] = extend, ["includeMetadata"] = metadata };
+        if (knownThreads is int threadCount) request["knownThreads"] = threadCount;
+        var next = await Send("view", request);
         if (next.Flag("stale")) return next;
         var count = (int)Math.Min(next.Number("count"), int.MaxValue);
         var keep = next.Number("changedFrom") >= previous && count >= previous;
@@ -56,7 +59,7 @@ public sealed class CallView(CollectorClient client) : IDisposable
             }
         }
         state = next;
-        Published?.Invoke(new(state, keep, blocks, first, revision != Revision));
+        Published?.Invoke(new(state, keep, blocks, first));
         return state;
     });
 
@@ -83,7 +86,7 @@ public sealed class CallView(CollectorClient client) : IDisposable
             if (!disposed)
             {
                 state = await client.Send("view", new { view = Id, advance = false }, lifetime.Token);
-                Published?.Invoke(new(state, true, [], 0, true));
+                Published?.Invoke(new(state, true, [], 0));
             }
         }
         return state;

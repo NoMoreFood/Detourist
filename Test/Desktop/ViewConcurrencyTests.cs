@@ -81,7 +81,8 @@ public static partial class Program
             {
                 WriteTrace(database, "INSERT INTO calls(target,id,tid,api,started,ended,parent,depth,caller," +
                     "result,error," +
-                    "flags,arguments,input,output) SELECT target,1502,tid,api,16000,16002,parent,depth,caller," +
+                    "flags,arguments,input,output) SELECT target,1502,tid,(SELECT id FROM apis WHERE target=0 " +
+                    "AND name='ReadFile'),16000,16002,parent,depth,caller," +
                     "result,error,flags,arguments,input,output FROM calls WHERE id=1; " +
                     "UPDATE session SET total_calls=1502;");
                 await owner.Advance(first: 0, last: 127);
@@ -243,6 +244,7 @@ public static partial class Program
                     await Task.Delay(25);
                 }
                 var displayedSummary = summaryGrid.ItemsSource;
+                summaryGrid.SelectAll();
                 var summaryDeadline = Field("nextSummary");
                 var due = (DateTime)summaryDeadline.GetValue(main)!;
                 var mainOwner = (CallView)Field("activeView").GetValue(main)!;
@@ -264,11 +266,30 @@ public static partial class Program
                         "An idle view left a throttled summary refresh pending.");
                     await Task.Delay(25);
                 }
+                Require(summaryGrid.SelectedItems.Count == 2 &&
+                    summaryGrid.SelectedItems.Cast<SummaryItem>().Sum(item => item.Calls) == 1503,
+                    "Refreshing live totals lost selected APIs or retained their old counts.");
                 WriteTrace(database, "INSERT INTO calls(target,id,tid,api,started,ended,parent,depth,caller,result," +
-                    "error,flags,arguments) SELECT target,1504,tid,api,16020,16022,parent,depth,caller,result," +
+                    "error,flags,arguments) SELECT target,1504,tid,api,16020,NULL,parent,depth,caller,result," +
                     "error,flags,arguments FROM calls WHERE id=1; UPDATE session SET total_calls=1504;");
-                await mainOwner.Advance(metadata: false);
-                await ((Task)advance.Invoke(main, [true])!);
+
+                // Finish while the export holds a snapshot. No further status poll will refresh the list.
+                var live = Field("live");
+                var snapshot = Path.Combine(directory, "snapshot.json");
+                Task writing, finishing;
+                await writeLock.WaitAsync();
+                try
+                {
+                    live.SetValue(main, true);
+                    writing = (Task)export.Invoke(main, [snapshot])!;
+                    live.SetValue(main, false);
+                    finishing = (Task)advance.Invoke(main, [true])!;
+                }
+                finally { writeLock.Release(); }
+                await Task.WhenAll(writing, finishing).WaitAsync(TimeSpan.FromSeconds(10));
+                using var exported = System.Text.Json.JsonDocument.Parse(await File.ReadAllTextAsync(snapshot));
+                Require(exported.RootElement.GetArrayLength() == 1503 && mainOwner.Count == 1504,
+                    "The export lost its snapshot or the list missed the last recorded call.");
                 deadline.Restart();
                 while (summaryGrid.ItemsSource.Cast<SummaryItem>().Sum(item => item.Calls) != 1504)
                 {
@@ -276,9 +297,49 @@ public static partial class Program
                     await Task.Delay(25);
                 }
 
+                // A return during the refresh interval keeps the strip visible and redraws it even without more calls.
+                summaryCheck.IsChecked = false;
+                var strip = (CallTimeline)main.FindName("Timeline");
+                var failures = typeof(CallTimeline).GetField("failures", members)!;
+                await Until(() => strip.HasData, "The timeline did not load.", 5);
+                var displayed = failures.GetValue(strip);
+                WriteTrace(database, "UPDATE calls SET ended=16022,flags=1 WHERE id=1504;");
+                Field("nextTimeline").SetValue(main, Environment.TickCount64 + 1000);
+                await ((Task)advance.Invoke(main, [false])!);
+                Require(strip.HasData && ReferenceEquals(displayed, failures.GetValue(strip)),
+                    "A live update cleared the timeline or forced an early scan.");
+                await Until(() => ((double[])failures.GetValue(strip)!).Sum() == 1,
+                    "An idle capture left its last failure off the timeline.", 5);
+
+                // New matches extend the current search, while changing the query replaces its results.
+                typeof(MainWindow).GetMethod("OpenFind", members)!.Invoke(main, null);
+                var findText = (TextBox)main.FindName("FindText");
+                var findStatus = (TextBlock)main.FindName("FindStatus");
+                findText.Text = "WriteFile";
+                await Until(() => findStatus.Text == $"{1503:N0} matches", "The name search did not finish.", 5);
+                var search = (CallView)Field("foundView").GetValue(main)!;
+                WriteTrace(database, "INSERT INTO calls(target,id,tid,api,started,ended,parent,depth,caller,result," +
+                    "error,flags,arguments) SELECT target,1505,tid,api,16030,16032,parent,depth,caller,result," +
+                    "error,flags,arguments FROM calls WHERE id=1; UPDATE session SET total_calls=1505;");
+                await ((Task)advance.Invoke(main, [true])!);
+                Require(search.Id != 0 && search.Count == 1504 && findStatus.Text == $"{1504:N0} matches",
+                    "The live search discarded its index or missed the final match.");
+                findText.Text = "ReadFile";
+                await Until(() => findStatus.Text == "1 match", "Changing the search retained stale matches.", 5);
+                typeof(MainWindow).GetMethod("CloseFind", members)!.Invoke(main, [main, new RoutedEventArgs()]);
+
+                // An unchanged thread list stays in place until another thread joins the capture.
+                var threads = (ComboBox)main.FindName("ThreadCombo");
+                var known = threads.Items.Count - 1;
+                var unchanged = await mainOwner.Advance(knownThreads: known);
+                Require(!unchanged.TryGetProperty("threads", out _) && threads.Items.Count == known + 1,
+                    "A live refresh resent or cleared the existing threads.");
+                WriteTrace(database, "INSERT INTO threads SELECT 1,coalesce(max(tid),0)+1 FROM threads;");
+                await mainOwner.Advance(knownThreads: known);
+                Require(threads.Items.Count == known + 2, "A new capture thread was missing from the filter.");
+
                 // A skipped child must reach Coverage while the parent is idle and capture is still running.
                 var reset = typeof(MainWindow).GetMethod("ResetSession", members)!;
-                var live = Field("live");
                 var diagnostics = Field("traceDiagnostics");
                 var records = Field("records");
                 var refresh = Field("refreshingView");
@@ -287,7 +348,6 @@ public static partial class Program
                 var quiet = Path.Combine(directory, "quiet.db");
                 var gateName = @"Local\Detourist.QuietCapture." + Guid.NewGuid().ToString("N");
                 using var gate = new EventWaitHandle(false, EventResetMode.AutoReset, gateName);
-                summaryCheck.IsChecked = false;
                 reset.Invoke(main, [quiet, "Quiet capture"]);
                 await mainClient.Send("launch", new { database = quiet, executable = targetPath,
                     arguments = "--protected-child " + gateName, apiMask = 0, followChildren = true,
