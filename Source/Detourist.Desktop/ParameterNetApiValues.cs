@@ -14,17 +14,14 @@ public static partial class ParameterValues
     private static void AddNetApiRecords(ParameterProperty parent, List<MemorySnapshot> inputs,
         List<MemorySnapshot> outputs)
     {
-        inputs = inputs.Where(value => value.Structure.Length > 0 || value.SecurityPart >= 0).ToList();
-        outputs = outputs.Where(value => value.Structure.Length > 0 || value.SecurityPart >= 0).ToList();
-        var before = inputs.FirstOrDefault(value => value.MemberOffset < 0);
-        var after = outputs.FirstOrDefault(value => value.MemberOffset < 0);
+        (inputs, outputs) = FilterSnapshots(inputs, outputs,
+            static value => value.Structure.Length > 0 || value.SecurityPart >= 0);
+        var (before, after) = FirstSnapshots(inputs, outputs, static value => value.MemberOffset < 0);
         var sample = after ?? before;
         if (sample is null || ApiMetadata.Structure(sample.Structure) is not { Size: > 0 } layout) return;
-        var extent = Math.Max(before?.OriginalBytes ?? 0, after?.OriginalBytes ?? 0);
-        var count = (int)Math.Min(extent / (uint)layout.Size, int.MaxValue);
+        var extent = RecordedExtent(before, after);
         var array = AddCapturedRecord(parent, "Records", sample.Structure + "[]", before, after,
-            new("Array", (int)Math.Min(extent, int.MaxValue), sample.Structure + "[]",
-                sample.Structure, count), "Integer");
+            CapturedArray(sample.Structure, layout.Size, extent), "Integer");
 
         // Each referenced field remains associated with its complete captured record.
         foreach (var offset in inputs.Concat(outputs).Where(value => value.MemberOffset >= 0)
@@ -37,12 +34,11 @@ public static partial class ParameterValues
             if (owner is null || field is null) continue;
             if (inputs.Concat(outputs).Any(value => value.MemberOffset == offset && value.SecurityPart >= 0))
             {
-                AddNetApiSecurity(owner, inputs.Where(value => value.MemberOffset == offset).ToList(),
-                    outputs.Where(value => value.MemberOffset == offset).ToList());
+                var (input, output) = FilterSnapshots(inputs, outputs, value => value.MemberOffset == offset);
+                AddNetApiSecurity(owner, input, output);
                 continue;
             }
-            before = inputs.FirstOrDefault(value => value.MemberOffset == offset);
-            after = outputs.FirstOrDefault(value => value.MemberOffset == offset);
+            (before, after) = FirstSnapshots(inputs, outputs, value => value.MemberOffset == offset);
             if ((before?.Sid ?? false) || (after?.Sid ?? false))
                 AddNetApiSid(owner, before, after);
             else if ((before?.Buffer ?? false) || (after?.Buffer ?? false))
@@ -74,8 +70,8 @@ public static partial class ParameterValues
         List<MemorySnapshot> outputs)
     {
         // Standalone descriptors and pointer arrays share the same bounded security-component rendering.
-        inputs = inputs.Where(value => value.SecurityPart >= 0 && (value.Flags & (uint)ValueFlags.NetApiData) == 0).ToList();
-        outputs = outputs.Where(value => value.SecurityPart >= 0 && (value.Flags & (uint)ValueFlags.NetApiData) == 0).ToList();
+        (inputs, outputs) = FilterSnapshots(inputs, outputs,
+            static value => value.SecurityPart >= 0 && !value.HasAny(ValueFlags.NetApiData));
         var table = inputs.FirstOrDefault(value => value.SecurityPart == 5);
         if (table is null)
         {
@@ -84,8 +80,7 @@ public static partial class ParameterValues
         }
         var array = AddCapturedNode(parent, "Security descriptors", new("PSECURITY_DESCRIPTOR[]", Kind: "Array"),
             table, null);
-        AddArray(array, new("Array", (int)Math.Min(table.OriginalBytes, int.MaxValue), "PSECURITY_DESCRIPTOR[]",
-            "PSECURITY_DESCRIPTOR", (int)Math.Min(table.OriginalBytes / 8, int.MaxValue)), table, null, 0, 0);
+        AddArray(array, CapturedArray("PSECURITY_DESCRIPTOR", 8, table.OriginalBytes), table, null, 0, 0);
         foreach (var offset in inputs.Where(value => value.SecurityPart == 0 && value.MemberOffset >= 0)
             .Select(value => value.MemberOffset).Distinct())
         {
@@ -98,8 +93,7 @@ public static partial class ParameterValues
     private static void AddNetApiSecurity(ParameterProperty parent, List<MemorySnapshot> inputs,
         List<MemorySnapshot> outputs)
     {
-        var before = inputs.FirstOrDefault(value => value.SecurityPart == 0);
-        var after = outputs.FirstOrDefault(value => value.SecurityPart == 0);
+        var (before, after) = FirstSnapshots(inputs, outputs, static value => value.SecurityPart == 0);
         var sample = after ?? before;
         if (sample is null) return;
         var relative = sample.OriginalBytes == 20 || sample.Bytes.Length >= 4 &&
@@ -112,8 +106,7 @@ public static partial class ParameterValues
         // Captured components belong to the descriptor's SDK pointer or relative-offset field.
         foreach (var (part, name) in new[] { (1, "Owner"), (2, "Group"), (3, "Dacl"), (4, "Sacl") })
         {
-            before = inputs.FirstOrDefault(value => value.SecurityPart == part);
-            after = outputs.FirstOrDefault(value => value.SecurityPart == part);
+            (before, after) = FirstSnapshots(inputs, outputs, value => value.SecurityPart == part);
             if (before is null && after is null) continue;
             var field = descriptor.Children.FirstOrDefault(value => value.Name == name);
             if (field is null) continue;
@@ -164,25 +157,13 @@ public static partial class ParameterValues
         var trailing = type is >= 9 and <= 16 or 0x12 or 0x15;
         if (type is 4 or > 0x15 || bytes < 8) return;
         var sample = output ?? input;
-        entry.Children.Add(new()
-        {
-            Name = "Mask", SignatureType = ParameterType.Infer("ACCESS_MASK"),
-            Input = input is { Bytes.Length: >= 8 } ? MemorySnapshot.Scalar(input.Bytes, 4, 4) : null,
-            Output = output is { Bytes.Length: >= 8 } ? MemorySnapshot.Scalar(output.Bytes, 4, 4) : null,
-            Level = entry.Level + 1, Hex = entry.Hex
-        });
+        entry.Children.Add(Field(entry, "Mask", ParameterType.Infer("ACCESS_MASK"), 4, 4));
         var sidOffset = 8;
         if (objectAce)
         {
             if (sample is not { Bytes.Length: >= 12 } || bytes < 12) return;
             var flags = MemorySnapshot.Scalar(sample.Bytes, 8, 4);
-            entry.Children.Add(new()
-            {
-                Name = "Flags", SignatureType = ParameterType.Infer("DWORD"),
-                Input = input is { Bytes.Length: >= 12 } ? MemorySnapshot.Scalar(input.Bytes, 8, 4) : null,
-                Output = output is { Bytes.Length: >= 12 } ? MemorySnapshot.Scalar(output.Bytes, 8, 4) : null,
-                Level = entry.Level + 1, Hex = entry.Hex
-            });
+            entry.Children.Add(Field(entry, "Flags", ParameterType.Infer("DWORD"), 8, 4));
             sidOffset = 12;
             static string? GuidText(MemorySnapshot? value) => value is { Bytes.Length: GuidSize } ?
                 new Guid(value.Bytes).ToString("B") : null;

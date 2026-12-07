@@ -60,12 +60,12 @@ public sealed record ParameterType(string Name, int Bits = 0, bool Signed = fals
             return new(type, 64, true);
 
         // Known enum choices retain a numeric escape hatch for values outside the catalog.
-        var choices = upper switch
+        EnumValue[] choices = upper switch
         {
-            "FINDEX_INFO_LEVELS" => new[] { new EnumValue("FindExInfoStandard", 0), new("FindExInfoBasic", 1) },
-            "FINDEX_SEARCH_OPS" => new[] { new EnumValue("FindExSearchNameMatch", 0),
-                new("FindExSearchLimitToDirectories", 1), new("FindExSearchLimitToDevices", 2) },
-            _ => Array.Empty<EnumValue>()
+            "FINDEX_INFO_LEVELS" => [new("FindExInfoStandard", 0), new("FindExInfoBasic", 1)],
+            "FINDEX_SEARCH_OPS" => [new("FindExSearchNameMatch", 0),
+                new("FindExSearchLimitToDirectories", 1), new("FindExSearchLimitToDevices", 2)],
+            _ => []
         };
         if (choices.Length != 0) return new(type, 32, Kind: "Enum") { Choices = choices };
         if (upper.EndsWith("_CLASS") || upper.EndsWith("_TYPE") || upper.EndsWith("_LEVEL"))
@@ -128,7 +128,9 @@ public sealed record MemorySnapshot(int Kind, uint Flags, ulong OriginalBytes, b
     bool Sid = false, bool Buffer = false, int SecurityPart = -1, int ElementSize = 0,
     int ParentArrayIndex = -1, int ParentElementIndex = -1, int VariantType = -1)
 {
-    public int AuditPart => (Flags & (uint)ValueFlags.AuditData) != 0 ? (int)(Flags >> 16) : -1;
+    internal bool HasAny(ValueFlags flags) => (Flags & (uint)flags) != 0;
+    internal uint Tag => Flags >> 16;
+    public int AuditPart => HasAny(ValueFlags.AuditData) ? (int)Tag : -1;
 
     public static MemorySnapshot FromJson(JsonElement item) => new((int)item.Number("kind"),
         (uint)item.Number("flags"), ulong.Parse(item.Text("originalBytes", "0"), CultureInfo.InvariantCulture),
@@ -154,14 +156,14 @@ public sealed record MemorySnapshot(int Kind, uint Flags, ulong OriginalBytes, b
     };
     public string Size => OriginalBytes > 0 ?
         $"{Bytes.Length:N0} / {OriginalBytes:N0} bytes" : $"{Bytes.Length:N0} bytes";
-    public string State => string.Join(", ", new[] { (Flags & (uint)ValueFlags.Truncated) != 0 ? "truncated" : "",
-        (Flags & (uint)ValueFlags.Unreadable) != 0 ? "unreadable" : "",
-        (Flags & (uint)ValueFlags.Pending) != 0 ? "pending" : "" }.Where(value => value.Length != 0));
+    public string State => string.Join(", ", new[] { HasAny(ValueFlags.Truncated) ? "truncated" : "",
+        HasAny(ValueFlags.Unreadable) ? "unreadable" : "",
+        HasAny(ValueFlags.Pending) ? "pending" : "" }.Where(value => value.Length != 0));
 
     public string Summary(bool hex)
     {
-        if ((Flags & (uint)ValueFlags.Unreadable) != 0) return "<unreadable>";
-        if ((Flags & (uint)ValueFlags.Pending) != 0 && Bytes.Length == 0) return "<pending>";
+        if (HasAny(ValueFlags.Unreadable)) return "<unreadable>";
+        if (HasAny(ValueFlags.Pending) && Bytes.Length == 0) return "<pending>";
         if (Kind == (int)ValueKind.Scalar && Bytes.Length is > 0 and <= 8)
             return new ParameterType(TypeName, Bytes.Length * 8).Format(Scalar(Bytes, 0, Bytes.Length), hex);
         var preview = Kind == (int)ValueKind.Utf16 ? "\"" + Text(Encoding.Unicode).Replace("\r", "\\r")
@@ -170,20 +172,21 @@ public sealed record MemorySnapshot(int Kind, uint Flags, ulong OriginalBytes, b
         return State.Length == 0 ? preview : preview + " · " + State;
     }
 
-    public string Text(Encoding encoding) => (Flags & (uint)ValueFlags.AutomationElement) != 0 ?
+    public string Text(Encoding encoding) => HasAny(ValueFlags.AutomationElement) ?
         encoding.GetString(Bytes) : encoding.GetString(Bytes).TrimEnd('\0');
 
     public string HexDump()
     {
         // Render buffers on demand rather than allocating one property per captured byte.
+        const int rowBytes = 16;
         var text = new StringBuilder();
-        for (var offset = 0; offset < Bytes.Length; offset += 16)
+        for (var offset = 0; offset < Bytes.Length; offset += rowBytes)
         {
             text.Append(offset.ToString("X8")).Append("  ");
-            for (var column = 0; column < 16; ++column)
+            for (var column = 0; column < rowBytes; ++column)
                 text.Append(offset + column < Bytes.Length ? Bytes[offset + column].ToString("X2") + " " : "   ");
-            text.Append(" ");
-            for (var column = offset; column < Math.Min(offset + 16, Bytes.Length); ++column)
+            text.Append(' ');
+            for (var column = offset; column < Math.Min(offset + rowBytes, Bytes.Length); ++column)
                 text.Append(Bytes[column] is >= 32 and < 127 ? (char)Bytes[column] : '.');
             text.AppendLine();
         }
@@ -208,7 +211,10 @@ public sealed class ParameterProperty : INotifyPropertyChanged
     public ParameterType? OverrideType { get; set; }
     public ParameterType Type => OverrideType ?? SignatureType;
     public string TypeName => Type.Name;
-    public int Parameter { get; init; } = -3;
+    internal const int ReturnSlot = -1;
+    internal const int LastErrorSlot = -2;
+    private const int NoSlot = -3;
+    public int Parameter { get; init; } = NoSlot;
     public int Level { get; set; }
     public ulong? Input { get; set; }
     public ulong? Output { get; set; }

@@ -43,8 +43,8 @@ public static partial class ParameterValues
             var index = (uint)buffer.Number("index");
             var memory = output.GetValueOrDefault(parameter, []).FirstOrDefault(value =>
                 value.Kind == (int)ValueKind.Bytes &&
-                (index == uint.MaxValue ? (value.Flags & (uint)ValueFlags.ReferencedData) == 0 :
-                    (value.Flags & (uint)ValueFlags.ReferencedData) != 0 && value.Flags >> 16 == index));
+                (index == uint.MaxValue ? !value.HasAny(ValueFlags.ReferencedData) :
+                    value.HasAny(ValueFlags.ReferencedData) && value.Tag == index));
             var row = new ParameterProperty
             {
                 Name = $"Buffer {parameter}" + (index == uint.MaxValue ? "" : $"[{index}]"),

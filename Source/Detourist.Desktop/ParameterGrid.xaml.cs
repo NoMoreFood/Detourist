@@ -107,15 +107,15 @@ public partial class ParameterGrid : UserControl
             row.OverrideType = before.OverrideType;
         }
         Rebuild();
-        PropertiesGrid.SelectedItem = selectedKey is null ? roots.FirstOrDefault() :
-            Keyed(roots).FirstOrDefault(item => item.Key == selectedKey).Row ?? roots.FirstOrDefault();
+        var restored = selectedKey is null ? null : Keyed(roots).FirstOrDefault(item => item.Key == selectedKey).Row;
+        PropertiesGrid.SelectedItem = restored ?? roots.FirstOrDefault();
     }
 
     public string[] Arguments()
     {
         Validate();
-        return roots.Where(row => row.Parameter >= 0 && row.Input.HasValue)
-            .Select(row => $"0x{row.EditedValue:X}").ToArray();
+        return [.. roots.Where(static row => row.Parameter >= 0 && row.Input.HasValue)
+            .Select(static row => $"0x{row.EditedValue:X}")];
     }
 
     private void RawSlotsChanged(object sender, RoutedEventArgs e)
@@ -126,13 +126,13 @@ public partial class ParameterGrid : UserControl
     public string Result()
     {
         Validate();
-        return $"0x{roots.First(row => row.Parameter == -1).EditedValue:X}";
+        return $"0x{roots.First(row => row.Parameter == ParameterProperty.ReturnSlot).EditedValue:X}";
     }
 
     public uint LastError()
     {
         Validate();
-        var value = roots.First(row => row.Parameter == -2).EditedValue;
+        var value = roots.First(row => row.Parameter == ParameterProperty.LastErrorSlot).EditedValue;
         if (value > uint.MaxValue) throw new FormatException("LastError must fit in 32 bits.");
         return (uint)value;
     }
@@ -387,11 +387,15 @@ public partial class ParameterGrid : UserControl
 
     private void ShowChoices(ParameterProperty row, ulong value)
     {
-        var choices = row.Type.Kind == "Boolean" ? new[] { new EnumValue("False", 0), new("True", 1) } :
-            row.Type.Choices;
-        if (choices.All(choice => choice.Value != value)) choices = [new("Current value", value), .. choices];
+        EnumValue[] choices = row.Type.Kind == "Boolean" ? [new("False", 0), new("True", 1)] : row.Type.Choices;
+        var selected = Array.Find(choices, choice => choice.Value == value);
+        if (selected is null)
+        {
+            selected = new("Current value", value);
+            choices = [selected, .. choices];
+        }
         ChoiceInput.ItemsSource = choices;
-        ChoiceInput.SelectedItem = choices.First(choice => choice.Value == value);
+        ChoiceInput.SelectedItem = selected;
     }
 
     private void SetExpanded(ParameterProperty row, bool expanded)

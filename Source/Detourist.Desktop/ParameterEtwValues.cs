@@ -7,13 +7,12 @@ public static partial class ParameterValues
     private static void AddEtwBuffers(ParameterProperty parent, List<MemorySnapshot> inputs,
         List<MemorySnapshot> outputs)
     {
-        inputs = inputs.Where(value => value.EtwFormat >= 0).ToList();
-        outputs = outputs.Where(value => value.EtwFormat >= 0).ToList();
+        (inputs, outputs) = FilterSnapshots(inputs, outputs, static value => value.EtwFormat >= 0);
         AddTraceMessageArguments(parent, inputs, outputs);
         foreach (var format in inputs.Concat(outputs).Select(value => value.EtwFormat).Distinct())
         {
-            var before = inputs.FirstOrDefault(value => value.EtwFormat == format && value.MemberOffset < 0);
-            var after = outputs.FirstOrDefault(value => value.EtwFormat == format && value.MemberOffset < 0);
+            var (before, after) = FirstSnapshots(inputs, outputs,
+                value => value.EtwFormat == format && value.MemberOffset < 0);
             var sample = after ?? before;
             var type = format switch
             {
@@ -21,6 +20,7 @@ public static partial class ParameterValues
                 3 => "MOF_FIELD", _ => ""
             };
             if (sample is null || ApiMetadata.Structure(type) is not { Size: > 0 } layout) continue;
+            var extent = RecordedExtent(before, after);
             var array = format is 0 or 3;
             var region = AddCapturedNode(parent, array ? format == 0 ? "Event data" : "MOF fields" : type,
                 new(type + (array ? "[]" : ""), Kind: array ? "Array" : "Structure"), before, after);
@@ -32,15 +32,14 @@ public static partial class ParameterValues
                     var nodes = new List<ParameterProperty> { region };
                     for (var index = 0; index < nodes.Count; ++index) nodes.AddRange(nodes[index].Children);
                     var pointer = nodes.FirstOrDefault(value => value.Name == "GuidPtr");
-                    var guidBefore = inputs.FirstOrDefault(value => value.EtwFormat == 4 && value.MemberOffset == 24);
-                    var guidAfter = outputs.FirstOrDefault(value => value.EtwFormat == 4 && value.MemberOffset == 24);
+                    var (guidBefore, guidAfter) = FirstSnapshots(inputs, outputs,
+                        static value => value.EtwFormat == 4 && value.MemberOffset == 24);
                     if (pointer is not null && (guidBefore is not null || guidAfter is not null) &&
                         ApiMetadata.Structure("GUID") is { } guidLayout)
                     {
                         AddCapturedRecord(pointer, "GUID", "GUID", guidBefore, guidAfter, guidLayout);
                     }
                 }
-                var extent = Math.Max(before?.OriginalBytes ?? 0, after?.OriginalBytes ?? 0);
                 if (extent > (uint)layout.Size && !inputs.Concat(outputs).Any(value => value.EtwFormat == 3))
                     AddCapturedNode(region, "Payload", new("byte[]"),
                         Slice(before, layout.Size, (int)Math.Min(extent - (uint)layout.Size, int.MaxValue)),
@@ -48,9 +47,7 @@ public static partial class ParameterValues
                 continue;
             }
 
-            var length = Math.Max(before?.OriginalBytes ?? 0, after?.OriginalBytes ?? 0);
-            AddArray(region, new("Array", (int)Math.Min(length, int.MaxValue), type + "[]", type,
-                (int)Math.Min(length / (uint)layout.Size, int.MaxValue)), before, after, 0, 0);
+            AddArray(region, CapturedArray(type, layout.Size, extent), before, after, 0, 0);
 
             // Event schema-independent payload bytes belong to their recorded descriptor's pointer field.
             foreach (var offset in inputs.Concat(outputs)
@@ -60,9 +57,10 @@ public static partial class ParameterValues
                 var recordName = $"[{offset / layout.Size}]";
                 var record = region.Children.FirstOrDefault(value => value.Name == recordName);
                 var pointer = record?.Children.FirstOrDefault(value => value.Name == (format == 0 ? "Ptr" : "DataPtr"));
-                if (pointer is not null) AddCapturedReference(pointer, "Bytes", new("byte[]"),
-                    inputs.FirstOrDefault(value => value.EtwFormat == format && value.MemberOffset == offset),
-                    outputs.FirstOrDefault(value => value.EtwFormat == format && value.MemberOffset == offset));
+                if (pointer is null) continue;
+                var (input, output) = FirstSnapshots(inputs, outputs,
+                    value => value.EtwFormat == format && value.MemberOffset == offset);
+                AddCapturedReference(pointer, "Bytes", new("byte[]"), input, output);
             }
             if (format == 0 && before is not null)
                 AddTraceLoggingEvent(region, before, inputs.Where(value => value.EtwFormat == 0 &&
@@ -91,7 +89,7 @@ public static partial class ParameterValues
         byte[]? Payload(int index)
         {
             var value = payloads.FirstOrDefault(item => item.MemberOffset == index * EventDataDescriptorSize);
-            return value is not null && (value.Flags & (uint)ValueFlags.Unreadable) == 0 &&
+            return value is not null && !value.HasAny(ValueFlags.Unreadable) &&
                 (ulong)value.Bytes.Length == value.OriginalBytes ? value.Bytes : null;
         }
         static string? Text(byte[] data, ref int offset, int end)
@@ -278,8 +276,7 @@ public static partial class ParameterValues
     private static void AddTraceMessageArguments(ParameterProperty parent, List<MemorySnapshot> inputs,
         List<MemorySnapshot> outputs)
     {
-        var before = inputs.FirstOrDefault(value => value.EtwFormat == 5);
-        var after = outputs.FirstOrDefault(value => value.EtwFormat == 5);
+        var (before, after) = FirstSnapshots(inputs, outputs, static value => value.EtwFormat == 5);
         if (before is null && after is null) return;
         var table = AddCapturedNode(parent, "Argument pairs", new("(PVOID, SIZE_T)[]", Kind: "Array"),
             before, after);
@@ -306,8 +303,8 @@ public static partial class ParameterValues
                 };
                 pair.Children.Add(field);
                 if (position != 0) continue;
-                var input = inputs.FirstOrDefault(value => value.EtwFormat == 6 && value.MemberOffset == offset);
-                var output = outputs.FirstOrDefault(value => value.EtwFormat == 6 && value.MemberOffset == offset);
+                var (input, output) = FirstSnapshots(inputs, outputs,
+                    value => value.EtwFormat == 6 && value.MemberOffset == offset);
                 if (input is null && output is null) continue;
                 AddCapturedNode(field, "Bytes", new("byte[]"),
                     input, output, parent.Hex);

@@ -8,6 +8,31 @@ public static partial class ParameterValues
 {
     private static readonly string[] FormatSizes = ["I64", "I32", "hh", "ll", "h", "l", "L", "z", "t", "j", "w", "I"];
 
+    private static string? ReadCapturedFormat(List<MemorySnapshot> snapshots, bool? wide = null,
+        int maxChars = int.MaxValue)
+    {
+        var sample = snapshots.FirstOrDefault(value => value.Kind is (int)ValueKind.Bytes or (int)ValueKind.Utf16 &&
+            !value.HasAny(ValueFlags.Unreadable));
+        if (sample is null || sample.Bytes.Length is 0 or > Protocol.MaxFormatSampleBytes) return null;
+        var unicode = wide ?? sample.Kind == (int)ValueKind.Utf16;
+        if (unicode && sample.Bytes.Length % 2 != 0) return null;
+        var format = (unicode ? Encoding.Unicode : Encoding.Latin1).GetString(sample.Bytes);
+        var end = format.IndexOf('\0');
+        return end < 0 || end > maxChars ? null : format[..end];
+    }
+
+    private static string? ReadFormatSize(string format, ref int offset, string[] sizes)
+    {
+        // Longer modifiers precede their prefixes in each list.
+        foreach (var size in sizes)
+        {
+            if (!format.AsSpan(offset).StartsWith(size, StringComparison.Ordinal)) continue;
+            offset += size.Length;
+            return size;
+        }
+        return null;
+    }
+
     private static Dictionary<int, ApiParameter> ListArguments(string function, ApiParameter[] prefix,
         JsonElement[] arguments)
     {
@@ -47,15 +72,15 @@ public static partial class ParameterValues
         var setupLog = function is "SetupWriteTextLog" or "SetupWriteTextLogError" or
             "DevRtlWriteTextLog" or "DevRtlWriteTextLogError";
         var debugging = function is "DbgPrint" or "DbgPrintEx" &&
-            System.IO.Path.GetFileName(module).Equals("ntdll.dll", StringComparison.OrdinalIgnoreCase);
+            IsModule(module, "ntdll.dll");
         var dbgeng = module.Equals("COM", StringComparison.OrdinalIgnoreCase) &&
             Regex.IsMatch(function,
                 @"^IDebugControl(?:[2-7])?::(?:ControlledOutput|OutputPrompt|Output)(?:VaList)?(?:Wide)?$");
         var reporting = function is "_CrtDbgReport" or "_CrtDbgReportW" or "_VCrtDbgReportA" or "_VCrtDbgReportW";
         var wdsTrace = function is "PxeTrace" or "PxeTraceV" &&
-            System.IO.Path.GetFileName(module).Equals("wdspxe.dll", StringComparison.OrdinalIgnoreCase) ||
+            IsModule(module, "wdspxe.dll") ||
             function is "WdsTransportServerTrace" or "WdsTransportServerTraceV" &&
-            System.IO.Path.GetFileName(module).Equals("wdsmc.dll", StringComparison.OrdinalIgnoreCase);
+            IsModule(module, "wdsmc.dll");
         var printing = function.Contains("printf", StringComparison.OrdinalIgnoreCase) ||
             setupLog || debugging || dbgeng || reporting || wdsTrace;
         var scanning = function.Contains("scanf", StringComparison.OrdinalIgnoreCase);
@@ -72,17 +97,11 @@ public static partial class ParameterValues
             setupLog && parameter.Name == "MessageStr" || (debugging || dbgeng) && parameter.Name == "Format" ||
             wdsTrace && parameter.Name is "pszFormat" or "pwszFormat");
         if (formatIndex < 0 || !input.TryGetValue((uint)formatIndex, out var snapshots)) return inferred;
-        var sample = snapshots.FirstOrDefault(value => value.Kind is (int)ValueKind.Bytes or (int)ValueKind.Utf16 &&
-            (value.Flags & (uint)ValueFlags.Unreadable) == 0);
-        if (sample is null || sample.Bytes.Length is 0 or > Protocol.MaxFormatSampleBytes) return inferred;
         var wide = shellFormat || windowFormat ? function.EndsWith('W') : dbgeng ? function.EndsWith("Wide") :
             wdsTrace || prefix[formatIndex].Type.Contains("wchar_t", StringComparison.OrdinalIgnoreCase);
         var defaultWide = wide && legacyWide;
-        if (wide && sample.Bytes.Length % 2 != 0) return inferred;
-        var format = (wide ? Encoding.Unicode : Encoding.Latin1).GetString(sample.Bytes);
-        var end = format.IndexOf('\0');
-        if (end < 0 || end > Protocol.MaxFormatStringChars) return inferred;
-        format = format[..end];
+        var format = ReadCapturedFormat(snapshots, wide, Protocol.MaxFormatStringChars);
+        if (format is null) return inferred;
         if (scanning) return ScanArguments(format, prefix.Length, argumentCount, wide, legacyWide, ucrt, provider,
             secureScan || function.EndsWith("_s", StringComparison.Ordinal) ||
                 function.EndsWith("_s_l", StringComparison.Ordinal));
@@ -122,6 +141,23 @@ public static partial class ParameterValues
             if (counted != (role == "counted")) conflictingRecord = true;
         }
 
+        // A dynamic width or precision consumes an integer argument, optionally selected by position.
+        bool Field(ref int offset, string role)
+        {
+            if (offset >= format.Length || format[offset] != '*')
+            {
+                Decimal(ref offset);
+                return true;
+            }
+            if (shellFormat || windowFormat) return false;
+            ++offset;
+            var position = Decimal(ref offset);
+            if (position > 0 && (offset >= format.Length || format[offset] != '$')) return false;
+            if (position > 0) ++offset;
+            Add(position, role, "Int32");
+            return true;
+        }
+
         // Interpret complete conversion directives; unknown syntax leaves every tail slot raw.
         for (var offset = 0; offset < format.Length; ++offset)
         {
@@ -139,35 +175,15 @@ public static partial class ParameterValues
                 if (windowFormat && !"-#0".Contains(format[offset])) return [];
                 ++offset;
             }
-            if (offset < format.Length && format[offset] == '*')
-            {
-                if (shellFormat || windowFormat) return [];
-                ++offset;
-                var width = Decimal(ref offset);
-                if (width > 0 && (offset >= format.Length || format[offset] != '$')) return [];
-                if (width > 0) ++offset;
-                Add(width, "width", "Int32");
-            }
-            else Decimal(ref offset);
+            if (!Field(ref offset, "width")) return [];
             if (offset < format.Length && format[offset] == '.')
             {
                 ++offset;
-                if (offset < format.Length && format[offset] == '*')
-                {
-                    if (shellFormat || windowFormat) return [];
-                    ++offset;
-                    var precision = Decimal(ref offset);
-                    if (precision > 0 && (offset >= format.Length || format[offset] != '$')) return [];
-                    if (precision > 0) ++offset;
-                    Add(precision, "precision", "Int32");
-                }
-                else Decimal(ref offset);
+                if (!Field(ref offset, "precision")) return [];
             }
-            var size = FormatSizes.FirstOrDefault(value =>
-                format.AsSpan(offset).StartsWith(value, StringComparison.Ordinal));
+            var size = ReadFormatSize(format, ref offset, FormatSizes);
             if (shellFormat && size is not null) return [];
             if (windowFormat && size is not null and not ("h" or "l" or "I")) return [];
-            if (size is not null) offset += size.Length;
             if (dbgeng && size == "I" && (offset >= format.Length || !"diuoxX".Contains(format[offset])))
             {
                 size = null;
@@ -252,9 +268,7 @@ public static partial class ParameterValues
             var suppressed = format[offset] == '*';
             if (suppressed) ++offset;
             while (offset < format.Length && char.IsAsciiDigit(format[offset])) ++offset;
-            var size = FormatSizes.FirstOrDefault(value =>
-                format.AsSpan(offset).StartsWith(value, StringComparison.Ordinal));
-            if (size is not null) offset += size.Length;
+            var size = ReadFormatSize(format, ref offset, FormatSizes);
             if (offset >= format.Length) return [];
             var specifier = format[offset];
             if (specifier == '[')
@@ -312,9 +326,8 @@ public static partial class ParameterValues
         List<MemorySnapshot> inputs, List<MemorySnapshot> outputs, bool hex)
     {
         var size = type.Bits / 8;
-        var before = inputs.FirstOrDefault(value => value.Kind == (int)ValueKind.Bytes);
-        var after = outputs.FirstOrDefault(value => value.Kind == (int)ValueKind.Bytes);
-        ulong? Read(MemorySnapshot? sample) => sample is not null && (sample.Flags & (uint)ValueFlags.Unreadable) == 0 &&
+        var (before, after) = FirstSnapshots(inputs, outputs, static value => value.Kind == (int)ValueKind.Bytes);
+        ulong? Read(MemorySnapshot? sample) => sample is not null && !sample.HasAny(ValueFlags.Unreadable) &&
             sample.Bytes.Length >= size ? MemorySnapshot.Scalar(sample.Bytes, 0, size) : null;
         var input = Read(before);
         var output = Read(after);
@@ -341,33 +354,33 @@ public static partial class ParameterValues
         // A shared counted pointer retains each character interpretation and its own captured descriptor.
         var sequence = interpretations?.ToArray() ?? [pointerType];
         var types = sequence.Distinct().ToArray();
-        var headers = inputs.Select((value, index) => (value, index))
-            .Where(item => item.value.Kind == (int)ValueKind.Bytes &&
-                (item.value.Flags & (uint)ValueFlags.ReferencedData) == 0).ToArray();
+        static bool IsHeader(MemorySnapshot value) =>
+            value.Kind == (int)ValueKind.Bytes && !value.HasAny(ValueFlags.ReferencedData);
+        var headers = inputs.Select(static (value, index) => (value, index))
+            .Where(static item => IsHeader(item.value)).ToArray();
         if (types.Length > 1) parent.SignatureType = ParameterType.Infer("void *");
         foreach (var interpretation in types)
         {
             var wide = interpretation.StartsWith("UNICODE", StringComparison.Ordinal);
+            var payloadKind = wide ? (int)ValueKind.Utf16 : (int)ValueKind.Bytes;
             var ordinal = Array.IndexOf(sequence, interpretation);
             var descriptor = ordinal < headers.Length ? headers[ordinal].value : null;
             var payload = descriptor is null ? null : inputs.Skip(headers[ordinal].index + 1)
-                .TakeWhile(value => value.Kind != (int)ValueKind.Bytes ||
-                    (value.Flags & (uint)ValueFlags.ReferencedData) != 0)
-                .FirstOrDefault(value => value.Kind == (wide ? (int)ValueKind.Utf16 : (int)ValueKind.Bytes) &&
-                    (value.Flags & (uint)ValueFlags.ReferencedData) != 0);
+                .TakeWhile(static value => !IsHeader(value))
+                .FirstOrDefault(value => value.Kind == payloadKind && value.HasAny(ValueFlags.ReferencedData));
             var layout = ApiMetadata.Structure(interpretation);
             if (layout is null) continue;
             AddSnapshot(parent, descriptor, null, layout);
             if (descriptor is null || descriptor.Bytes.Length < parent.PointerSize * 2 ||
-                (descriptor.Flags & (uint)ValueFlags.Unreadable) != 0) continue;
+                descriptor.HasAny(ValueFlags.Unreadable)) continue;
             var length = MemorySnapshot.Scalar(descriptor.Bytes, 0, 2);
             var address = MemorySnapshot.Scalar(descriptor.Bytes, parent.PointerSize, parent.PointerSize);
             var buffer = parent.Children.Last().Children.Single(value => value.Name == "Buffer");
-            if (length == 0 && address != 0) payload = new(wide ? (int)ValueKind.Utf16 : (int)ValueKind.Bytes, 0, 0, []);
-            var text = payload is null ? null : (wide ? System.Text.Encoding.Unicode :
-                System.Text.Encoding.Latin1).GetString(payload.Bytes.AsSpan(0,
-                    Math.Min(payload.Bytes.Length, wide ? (Protocol.MaxPreviewChars + 1) * 2 :
-                        Protocol.MaxPreviewChars + 1))).Replace("\r", "\\r").Replace("\n", "\\n")
+            if (length == 0 && address != 0) payload = new(payloadKind, 0, 0, []);
+            var encoding = wide ? System.Text.Encoding.Unicode : System.Text.Encoding.Latin1;
+            var previewBytes = (Protocol.MaxPreviewChars + 1) * (wide ? 2 : 1);
+            var text = payload is null ? null : encoding.GetString(payload.Bytes.AsSpan(0,
+                Math.Min(payload.Bytes.Length, previewBytes))).Replace("\r", "\\r").Replace("\n", "\\n")
                 .Replace("\0", "\\0");
             if (text?.Length > Protocol.MaxPreviewChars) text = text[..Protocol.MaxPreviewChars] + "…";
             buffer.Children.Add(new()
@@ -375,7 +388,7 @@ public static partial class ParameterValues
                 Name = "Text", SignatureType = new(wide ? "wchar_t *" : "char *", Kind: "Pointer"),
                 Level = buffer.Level + 1, Hex = parent.Hex, InputMemory = payload,
                 InputLabel = payload is null ? address == 0 ? "<null>" : "<not captured>" :
-                    (payload.Flags & (uint)ValueFlags.Unreadable) != 0 ? "<unreadable>" : $"\"{text}\"" +
+                    payload.HasAny(ValueFlags.Unreadable) ? "<unreadable>" : $"\"{text}\"" +
                     (payload.State.Length == 0 ? "" : " · " + payload.State)
             });
         }

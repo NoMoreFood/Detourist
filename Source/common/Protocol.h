@@ -330,6 +330,14 @@ struct Value
     uint32_t flags;
     uint32_t capturedBytes;
     uint64_t originalBytes;
+
+    // Managed arrays pack the element stride above the element count.
+    uint32_t ManagedElementSize() const { return static_cast<uint32_t>(originalBytes >> 32); }
+    uint64_t OriginalSize() const
+    {
+        return kind == ValueKind::ManagedArray ? uint64_t{ManagedElementSize()} * static_cast<uint32_t>(originalBytes) :
+            originalBytes;
+    }
 };
 static_assert(sizeof(Value) == 24);
 

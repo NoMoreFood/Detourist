@@ -4,34 +4,39 @@ namespace Detourist.Desktop;
 
 public static partial class ParameterValues
 {
+    private static void AddLdapValues(ParameterProperty parent, List<MemorySnapshot> inputs,
+        List<MemorySnapshot> outputs)
+    {
+        (inputs, outputs) = FilterSnapshots(inputs, outputs, static value => value.HasAny(ValueFlags.LdapData));
+        if (inputs.Count == 0 && outputs.Count == 0) return;
+        AddLdapModifications(parent, inputs, outputs);
+        AddLdapControls(parent, inputs, outputs);
+        AddLdapBerValues(parent, inputs, outputs);
+    }
+
+    private static IEnumerable<int> LdapIndices(List<MemorySnapshot> inputs, List<MemorySnapshot> outputs, int part) =>
+        inputs.Concat(outputs).Where(value => value.LdapPart == part).Select(value => value.ModIndex).Distinct();
+
     private static (MemorySnapshot? Before, MemorySnapshot? After) LdapPair(List<MemorySnapshot> inputs,
         List<MemorySnapshot> outputs, int index, int part, int? element = null)
     {
-        bool Matches(MemorySnapshot sample) => sample.ModIndex == index && sample.LdapPart == part &&
-            (element is null || sample.ElementIndex == element);
-        return (inputs.FirstOrDefault(Matches), outputs.FirstOrDefault(Matches));
+        return FirstSnapshots(inputs, outputs, sample => sample.ModIndex == index && sample.LdapPart == part &&
+            (element is null || sample.ElementIndex == element));
     }
 
     private static void AddLdapControls(ParameterProperty parent, List<MemorySnapshot> inputs,
         List<MemorySnapshot> outputs)
     {
-        inputs = inputs.Where(value => (value.Flags & (uint)ValueFlags.LdapData) != 0 &&
-            value.LdapPart is >= 7 and <= 10).ToList();
-        outputs = outputs.Where(value => (value.Flags & (uint)ValueFlags.LdapData) != 0 &&
-            value.LdapPart is >= 7 and <= 10).ToList();
-        if (inputs.Count == 0 && outputs.Count == 0) return;
+        if (!inputs.Concat(outputs).Any(value => value.LdapPart is >= 7 and <= 10)) return;
         var layout = ApiMetadata.Structure(parent.SignatureType.Name);
         if (layout?.Name is not ("LDAPControlA" or "LDAPControlW")) return;
-        var pointers = inputs.Concat(outputs).Any(value => value.LdapPart == 10);
-        var container = parent;
-        if (pointers)
-            container = AddCapturedNode(parent, "Controls", new(layout.Name + " *[]"),
-                inputs.FirstOrDefault(value => value.LdapPart == 10),
-                outputs.FirstOrDefault(value => value.LdapPart == 10));
+        var (beforeTable, afterTable) = FirstSnapshots(inputs, outputs, static value => value.LdapPart == 10);
+        var pointers = beforeTable is not null || afterTable is not null;
+        var container = pointers ? AddCapturedNode(parent, "Controls", new(layout.Name + " *[]"),
+            beforeTable, afterTable) : parent;
 
         // Control fields retain their own OID and binary payload, including embedded zero bytes.
-        foreach (var index in inputs.Concat(outputs).Where(value => value.LdapPart == 7)
-            .Select(value => value.ModIndex).Distinct())
+        foreach (var index in LdapIndices(inputs, outputs, 7))
         {
             var (before, after) = LdapPair(inputs, outputs, index, 7);
             var control = AddCapturedRecord(container, pointers ? $"[{index}]" : layout.Name,
@@ -58,38 +63,29 @@ public static partial class ParameterValues
     private static void AddLdapBerValues(ParameterProperty parent, List<MemorySnapshot> inputs,
         List<MemorySnapshot> outputs)
     {
-        var samples = inputs.Concat(outputs).Where(value => (value.Flags & (uint)ValueFlags.LdapData) != 0).ToArray();
-        if (samples.Any(value => value.LdapPart is 1 or 7 or 10 or 11) ||
-            !samples.Any(value => value.LdapPart == 5)) return;
+        var (beforeTable, afterTable) = FirstSnapshots(inputs, outputs, static value => value.LdapPart == 11);
+        var vector = beforeTable is not null || afterTable is not null;
+        if (!vector && inputs.Concat(outputs).Any(value => value.LdapPart is 1 or 7 or 10)) return;
         var layout = ApiMetadata.Structure("BERVAL");
         if (layout is null) return;
-        var before = inputs.FirstOrDefault(value => value.LdapPart == 5 && (value.Flags & (uint)ValueFlags.LdapData) != 0);
-        var after = outputs.FirstOrDefault(value => value.LdapPart == 5 && (value.Flags & (uint)ValueFlags.LdapData) != 0);
-        var descriptor = AddCapturedRecord(parent, layout.Name ?? "BERVAL", layout.Name ?? "BERVAL",
-            before, after, layout);
-        AddBerBytes(descriptor,
-            inputs.FirstOrDefault(value => value.LdapPart == 6 && (value.Flags & (uint)ValueFlags.LdapData) != 0),
-            outputs.FirstOrDefault(value => value.LdapPart == 6 && (value.Flags & (uint)ValueFlags.LdapData) != 0));
-    }
+        var name = layout.Name ?? "BERVAL";
+        if (!vector)
+        {
+            var (before, after) = FirstSnapshots(inputs, outputs, static value => value.LdapPart == 5);
+            if (before is null && after is null) return;
+            var descriptor = AddCapturedRecord(parent, name, name, before, after, layout);
+            (before, after) = FirstSnapshots(inputs, outputs, static value => value.LdapPart == 6);
+            AddBerBytes(descriptor, before, after);
+            return;
+        }
 
-    private static void AddLdapBerArrays(ParameterProperty parent, List<MemorySnapshot> inputs,
-        List<MemorySnapshot> outputs)
-    {
-        inputs = inputs.Where(value => (value.Flags & (uint)ValueFlags.LdapData) != 0).ToList();
-        outputs = outputs.Where(value => (value.Flags & (uint)ValueFlags.LdapData) != 0).ToList();
-        var beforeTable = inputs.FirstOrDefault(value => value.LdapPart == 11);
-        var afterTable = outputs.FirstOrDefault(value => value.LdapPart == 11);
-        if (beforeTable is null && afterTable is null) return;
-        var layout = ApiMetadata.Structure("BERVAL");
-        if (layout is null) return;
         var table = AddCapturedNode(parent, "Values", new("BERVAL *[]"), beforeTable, afterTable);
 
         // Binary values preserve their vector index, descriptor fields and counted bytes.
-        foreach (var index in inputs.Concat(outputs).Where(value => value.LdapPart == 5)
-            .Select(value => value.ModIndex).Distinct())
+        foreach (var index in LdapIndices(inputs, outputs, 5))
         {
             var (before, after) = LdapPair(inputs, outputs, index, 5);
-            var value = AddCapturedRecord(table, $"[{index}]", layout.Name ?? "BERVAL", before, after, layout);
+            var value = AddCapturedRecord(table, $"[{index}]", name, before, after, layout);
             (before, after) = LdapPair(inputs, outputs, index, 6);
             AddBerBytes(value, before, after);
         }
@@ -99,23 +95,21 @@ public static partial class ParameterValues
         List<MemorySnapshot> outputs)
     {
         const uint SyncAllMask = (uint)(ValueFlags.LdapData | ValueFlags.SyncAllData);
-        inputs = inputs.Where(value => (value.Flags & SyncAllMask) == (uint)ValueFlags.SyncAllData).ToList();
-        outputs = outputs.Where(value => (value.Flags & SyncAllMask) == (uint)ValueFlags.SyncAllData).ToList();
+        (inputs, outputs) = FilterSnapshots(inputs, outputs,
+            static value => (value.Flags & SyncAllMask) == (uint)ValueFlags.SyncAllData);
         if (inputs.Count == 0 && outputs.Count == 0) return;
         var structure = ApiMetadata.Structure(parent.SignatureType.Name);
-        var table = AddCapturedNode(parent, "Errors",
-            new((structure?.Name ?? "DS_REPSYNCALL_ERRINFO") + " *[]"),
-            inputs.FirstOrDefault(value => value.SyncPart == 1),
-            outputs.FirstOrDefault(value => value.SyncPart == 1));
+        var name = structure?.Name ?? "DS_REPSYNCALL_ERRINFO";
+        var (beforeTable, afterTable) = FirstSnapshots(inputs, outputs, static value => value.SyncPart == 1);
+        var table = AddCapturedNode(parent, "Errors", new(name + " *[]"), beforeTable, afterTable);
 
         // Returned error descriptors remain paired with their server and source strings.
         foreach (var index in inputs.Concat(outputs).Where(value => value.SyncPart == 2)
             .Select(value => value.ErrorIndex).Distinct())
         {
-            var before = inputs.FirstOrDefault(value => value.SyncPart == 2 && value.ErrorIndex == index);
-            var after = outputs.FirstOrDefault(value => value.SyncPart == 2 && value.ErrorIndex == index);
-            var error = AddCapturedRecord(table, $"[{index}]", structure?.Name ?? "DS_REPSYNCALL_ERRINFO",
-                before, after, structure, "Integer");
+            var (before, after) = FirstSnapshots(inputs, outputs,
+                value => value.SyncPart == 2 && value.ErrorIndex == index);
+            var error = AddCapturedRecord(table, $"[{index}]", name, before, after, structure, "Integer");
             foreach (var member in inputs.Concat(outputs)
                 .Where(value => value.SyncPart == 3 && value.ErrorIndex == index)
                 .Select(value => value.MemberOffset).Distinct())
@@ -123,10 +117,8 @@ public static partial class ParameterValues
                 var field = structure?.Fields?.FirstOrDefault(value => value.Offset == member * 8);
                 var owner = error.Children.FirstOrDefault(value => value.Name == field?.Name);
                 if (owner is null || field is null) continue;
-                before = inputs.FirstOrDefault(value => value.SyncPart == 3 && value.ErrorIndex == index &&
-                    value.MemberOffset == member);
-                after = outputs.FirstOrDefault(value => value.SyncPart == 3 && value.ErrorIndex == index &&
-                    value.MemberOffset == member);
+                (before, after) = FirstSnapshots(inputs, outputs,
+                    value => value.SyncPart == 3 && value.ErrorIndex == index && value.MemberOffset == member);
                 AddCapturedReference(owner, "Text", new(field.Type, Kind: "Pointer"), before, after, true);
             }
         }
@@ -135,21 +127,17 @@ public static partial class ParameterValues
     private static void AddLdapModifications(ParameterProperty parent, List<MemorySnapshot> inputs,
         List<MemorySnapshot> outputs)
     {
-        inputs = inputs.Where(value => (value.Flags & (uint)ValueFlags.LdapData) != 0).ToList();
-        outputs = outputs.Where(value => (value.Flags & (uint)ValueFlags.LdapData) != 0).ToList();
         if (!inputs.Concat(outputs).Any(value => value.LdapPart == 1 ||
             value.LdapPart == 0 && value.Kind == (int)ValueKind.Bytes)) return;
         var structure = ApiMetadata.Structure(parent.SignatureType.Name);
         var wide = structure?.Name?.EndsWith('W') == true;
         var textType = wide ? "wchar_t *" : "char *";
-        var beforeTable = inputs.FirstOrDefault(value => value.LdapPart == 0);
-        var afterTable = outputs.FirstOrDefault(value => value.LdapPart == 0);
+        var (beforeTable, afterTable) = FirstSnapshots(inputs, outputs, static value => value.LdapPart == 0);
         var table = AddCapturedNode(parent, "Modification pointers", new((structure?.Name ?? "LDAPMod") + " *[]"),
             beforeTable, afterTable);
 
         // Each modification retains its own descriptor, attribute name, values and binary lengths.
-        foreach (var index in inputs.Concat(outputs).Where(value => value.LdapPart == 1)
-            .Select(value => value.ModIndex).Distinct())
+        foreach (var index in LdapIndices(inputs, outputs, 1))
         {
             var (before, after) = LdapPair(inputs, outputs, index, 1, 0);
             var descriptor = after ?? before!;
@@ -195,10 +183,9 @@ public static partial class ParameterValues
         Dictionary<uint, List<MemorySnapshot>> input, int argumentCount)
     {
         var result = new Dictionary<int, BerArgument>();
-        if (!System.IO.Path.GetFileName(module).Equals("wldap32.dll", StringComparison.OrdinalIgnoreCase) ||
-            function is not ("ber_printf" or "ber_scanf")) return result;
+        if (function is not ("ber_printf" or "ber_scanf") || !IsModule(module, "wldap32.dll")) return result;
         var sample = input.GetValueOrDefault(1u, []).FirstOrDefault(value => value.Kind == (int)ValueKind.Bytes &&
-            value.Bytes.Length > 0 && (value.Flags & (uint)ValueFlags.Unreadable) == 0);
+            value.Bytes.Length > 0 && !value.HasAny(ValueFlags.Unreadable));
         if (sample is null) return result;
         var encode = function == "ber_printf";
         var next = 2;
@@ -277,8 +264,7 @@ public static partial class ParameterValues
             };
             parent.Children.Add(container);
         }
-        var before = inputs.Where(value => value.Kind == (int)ValueKind.Bytes).ToList();
-        var after = outputs.Where(value => value.Kind == (int)ValueKind.Bytes).ToList();
+        var (before, after) = FilterSnapshots(inputs, outputs, static value => value.Kind == (int)ValueKind.Bytes);
         var layout = ApiMetadata.Structure("BERVAL");
 
         void Descriptor(ParameterProperty owner, MemorySnapshot? first, MemorySnapshot? second,
@@ -298,13 +284,13 @@ public static partial class ParameterValues
         // Array elements retain their recorded index; incomplete pointer prefixes cannot establish an element.
         if (argument.Token is 'v' or 'V')
         {
-            var first = before.FirstOrDefault(value => (value.Flags & (uint)ValueFlags.StringArrayElement) == 0);
-            var second = after.FirstOrDefault(value => (value.Flags & (uint)ValueFlags.StringArrayElement) == 0);
+            var (first, second) = FirstSnapshots(before, after,
+                static value => !value.HasAny(ValueFlags.StringArrayElement));
             if (first is null && second is null) return;
             var array = AddCapturedNode(container, "Values", new(argument.Token == 'V' ? "BERVAL *[]" : "char *[]"),
                 first, second, parent.Hex);
-            foreach (var index in before.Concat(after).Where(value =>
-                (value.Flags & (uint)ValueFlags.StringArrayElement) != 0)
+            foreach (var index in before.Concat(after).Where(static value =>
+                value.HasAny(ValueFlags.StringArrayElement))
                 .Select(value => value.ElementIndex).Where(index => index >= 0).Distinct().Order())
             {
                 bool Present(MemorySnapshot? table) => table is not null &&

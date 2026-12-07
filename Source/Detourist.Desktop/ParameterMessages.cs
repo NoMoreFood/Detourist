@@ -1,9 +1,9 @@
-using System.Text;
-
 namespace Detourist.Desktop;
 
 public static partial class ParameterValues
 {
+    private static readonly string[] MessageSizes = ["I64", "I32", "ll", "h", "l", "w", "I"];
+
     private static Dictionary<int, ApiParameter> PromptArguments(bool wide, uint template, int argumentCount)
     {
         // The dialog title precedes inserts that the system prompt templates fix with explicit %ls or %hs.
@@ -33,16 +33,7 @@ public static partial class ParameterValues
         Dictionary<uint, List<MemorySnapshot>> input, int argumentCount)
     {
         // Resource templates use the same character encoding as direct message strings.
-        var sample = input.GetValueOrDefault(2u, []).FirstOrDefault(value =>
-            value.Kind is (int)ValueKind.Bytes or (int)ValueKind.Utf16 &&
-            (value.Flags & (uint)ValueFlags.Unreadable) == 0);
-        if (sample is null || sample.Bytes.Length is 0 or > Protocol.MaxFormatSampleBytes ||
-            sample.Kind == (int)ValueKind.Utf16 && sample.Bytes.Length % 2 != 0)
-            return [];
-        var format = (sample.Kind == (int)ValueKind.Utf16 ? Encoding.Unicode : Encoding.Latin1).GetString(sample.Bytes);
-        var end = format.IndexOf('\0');
-        if (end < 0) return [];
-        format = format[..end];
+        if (!input.TryGetValue(2u, out var snapshots) || ReadCapturedFormat(snapshots) is not { } format) return [];
         var inferred = new Dictionary<int, ApiParameter>();
         var contracts = new Dictionary<int, int>();
         var cache = new List<int>();
@@ -55,6 +46,13 @@ public static partial class ParameterValues
             contracts[index] = contract;
             inferred.TryAdd(index, new($"{role}[{index - 4}]", type));
             return true;
+        }
+
+        bool ReadDynamicField(ref int offset)
+        {
+            if (offset < format.Length && format[offset] == '*') { ++offset; return true; }
+            while (offset < format.Length && char.IsAsciiDigit(format[offset])) ++offset;
+            return false;
         }
 
         // Numbered va_list inserts cache ordinary slots; the first extra star argument bypasses that cache.
@@ -76,17 +74,13 @@ public static partial class ParameterValues
             {
                 ++offset;
                 while (offset < format.Length && "-+ #0".Contains(format[offset])) ++offset;
-                if (offset < format.Length && format[offset] == '*') { widthArgument = true; ++offset; }
-                else while (offset < format.Length && char.IsAsciiDigit(format[offset])) ++offset;
+                widthArgument = ReadDynamicField(ref offset);
                 if (offset < format.Length && format[offset] == '.')
                 {
                     ++offset;
-                    if (offset < format.Length && format[offset] == '*') { precisionArgument = true; ++offset; }
-                    else while (offset < format.Length && char.IsAsciiDigit(format[offset])) ++offset;
+                    precisionArgument = ReadDynamicField(ref offset);
                 }
-                size = new[] { "I64", "I32", "ll", "h", "l", "w", "I" }.FirstOrDefault(value =>
-                    format.AsSpan(offset).StartsWith(value, StringComparison.Ordinal));
-                if (size is not null) offset += size.Length;
+                size = ReadFormatSize(format, ref offset, MessageSizes);
                 if (offset >= format.Length) return [];
                 specifier = format[offset++];
                 if (offset >= format.Length || format[offset] != '!') return [];

@@ -56,17 +56,25 @@ public static partial class ParameterValues
             }
             else runtimeLayouts[0] = Layout(descriptor);
         }
-        var signature = call.Text("parameters");
-        var arrow = signature.LastIndexOf(" -> ", StringComparison.Ordinal);
-        var resultType = arrow < 0 ? "uintptr_t" : signature[(arrow + 4)..];
+        var originalSignature = call.Text("parameters");
+        var signature = originalSignature;
+        const string resultSeparator = " -> ";
+        var arrow = signature.LastIndexOf(resultSeparator, StringComparison.Ordinal);
+        var resultType = arrow < 0 ? "uintptr_t" : signature[(arrow + resultSeparator.Length)..];
         if (runtimeResult is not null) resultType = runtimeResult.Name + (resultType.EndsWith('&') ? "&" : "");
         if (arrow >= 0) signature = signature[..arrow];
-        if (arrow >= 0 && signature.StartsWith("Raw CLR argument regions; ", StringComparison.Ordinal))
-            signature = signature["Raw CLR argument regions; ".Length..];
+        const string rawPrefix = "Raw CLR argument regions; ";
+        if (arrow >= 0 && signature.StartsWith(rawPrefix, StringComparison.Ordinal))
+            signature = signature[rawPrefix.Length..];
         var managed = Protocol.IsManagedApi(call.Number("api"));
+        MemorySnapshot? ManagedAggregate(List<MemorySnapshot> values) =>
+            managed && !values.Any(value => value.Kind == (int)ValueKind.Scalar) ?
+                values.FirstOrDefault(value => value.Kind == (int)ValueKind.Bytes && value.OriginalBytes > 8) : null;
+
         var declarations = Split(signature);
         var functionName = call.Text("name");
-        var definition = ApiMetadata.Function(functionName, call.Text("module"), call.Text("parameters"));
+        var module = call.Text("module");
+        var definition = ApiMetadata.Function(functionName, module, originalSignature);
         var parameters = definition?.Parameters ?? declarations.Select((declaration, index) =>
         {
             var (name, type) = Declaration(declaration, index);
@@ -76,13 +84,14 @@ public static partial class ParameterValues
         var consumedArguments = call.Items("arguments");
         var arguments = rawSlots && call.TryGetProperty("rawArguments", out _) ?
             call.Items("rawArguments") : consumedArguments;
-        var avi = parameters.Length == 6 && call.Text("module").Equals("avifil32.dll",
+        ulong Argument(int index) => ParameterType.ParseHex(arguments[index].ToString());
+
+        var avi = parameters.Length == 6 && module.Equals("avifil32.dll",
             StringComparison.OrdinalIgnoreCase) && functionName is "AVISave" or "AVISaveA" or "AVISaveW";
-        var aviStreams = avi && arguments.Length > 3 ? unchecked((int)new ParameterType("UInt64")
-            .Parse(arguments[3].ToString(), true)) : 0;
+        var aviStreams = avi && arguments.Length > 3 ? unchecked((int)Argument(3)) : 0;
         var aviObserved = Math.Clamp(aviStreams, 0, Math.Max(0, (consumedArguments.Length - 4) / 2));
         var audit = functionName == "AuthzReportSecurityEvent" &&
-            call.Text("module").Equals("authz.dll", StringComparison.OrdinalIgnoreCase);
+            module.Equals("authz.dll", StringComparison.OrdinalIgnoreCase);
         var auditArguments = AuthzArguments(audit ? consumedArguments : []);
         var rpcArguments = RpcArguments(call);
         var rows = new List<ParameterProperty>();
@@ -96,41 +105,37 @@ public static partial class ParameterValues
                 .Select(buffer => (uint)buffer.Number("parameter")).ToHashSet();
             if (vectors.Count != 0) output = output.ToDictionary(item => item.Key, item => vectors.Contains(item.Key) ?
                 item.Value.Where(value => value.Kind != (int)ValueKind.Bytes ||
-                    (value.Flags & (uint)ValueFlags.ReferencedData) == 0).ToList() : item.Value);
+                    !value.HasAny(ValueFlags.ReferencedData)).ToList() : item.Value);
         }
-        var raw = (call.Number("flags") & (long)EventFlags.RawArguments) != 0;
+        var flags = (EventFlags)call.Number("flags");
+        var raw = (flags & EventFlags.RawArguments) != 0;
+        var decodeRaw = definition is not null && raw;
         var scanning = functionName.Contains("scanf", StringComparison.Ordinal);
+        var scanDisplay = functionName.Contains("scanf", StringComparison.OrdinalIgnoreCase);
         var common = functionName.Contains("_common_v", StringComparison.Ordinal);
-        var options = common && arguments.Length > 0 ?
-            ParameterType.ParseHex(arguments[0].ToString()) : 0;
+        var options = common && arguments.Length > 0 ? Argument(0) : 0;
         var legacyWide = !common || (options & (scanning ? 2u : 4u)) != 0;
         var secureScan = scanning && common && (options & 1) != 0;
-        var ber = definition is not null && raw ?
-            BerArguments(functionName, call.Text("module"), input, arguments.Length) : [];
+        var ber = decodeRaw ? BerArguments(functionName, module, input, arguments.Length) : [];
         var countedTypes = new Dictionary<int, List<string>>();
-        var formatted = definition is not null && raw ?
-            FormatArguments(functionName, call.Text("module"), parameters, input,
-                arguments.Length, legacyWide, countedTypes, secureScan) : [];
-        if (definition is not null && raw && arguments.Length > 0 &&
+        var formatted = decodeRaw ? FormatArguments(functionName, module, parameters, input,
+            arguments.Length, legacyWide, countedTypes, secureScan) : [];
+        if (decodeRaw && arguments.Length > 0 &&
             functionName is "OleUIPromptUserA" or "OleUIPromptUserW" &&
-            System.IO.Path.GetFileName(call.Text("module")).Equals("oledlg.dll", StringComparison.OrdinalIgnoreCase))
-            formatted = PromptArguments(functionName.EndsWith('W'),
-                (uint)ParameterType.ParseHex(arguments[0].ToString()), arguments.Length);
-        if (definition is not null && raw && arguments.Length > 2 && functionName == "WdsCliLog" &&
-            System.IO.Path.GetFileName(call.Text("module")).Equals("wdsclientapi.dll",
-                StringComparison.OrdinalIgnoreCase))
-            formatted = WdsLogArguments((uint)ParameterType.ParseHex(arguments[2].ToString()),
-                arguments.Length);
-        var listed = definition is not null && raw ?
-            ListArguments(functionName, parameters, arguments) : [];
+            IsModule(module, "oledlg.dll"))
+            formatted = PromptArguments(functionName.EndsWith('W'), (uint)Argument(0), arguments.Length);
+        if (decodeRaw && arguments.Length > 2 && functionName == "WdsCliLog" &&
+            IsModule(module, "wdsclientapi.dll"))
+            formatted = WdsLogArguments((uint)Argument(2), arguments.Length);
+        var listed = decodeRaw ? ListArguments(functionName, parameters, arguments) : [];
         var argumentList = Array.FindIndex(parameters, parameter =>
             parameter.Name == "_ArgList" || parameter.Type == "va_list");
         var listValues = input.GetValueOrDefault((uint)argumentList, []);
-        var listCount = listValues.Where(value => (value.Flags & 64) != 0)
+        var listCount = listValues.Where(value => value.HasAny(ValueFlags.StringArrayElement))
             .Select(value => value.ElementIndex + 1).DefaultIfEmpty().Max();
         var listCountedTypes = new Dictionary<int, List<string>>();
         var listTypes = argumentList >= 0 && listCount > 0 ?
-            FormatArguments(functionName, call.Text("module"), parameters, input,
+            FormatArguments(functionName, module, parameters, input,
                 parameters.Length + listCount, legacyWide, listCountedTypes, secureScan)
                 .ToDictionary(value => value.Key - parameters.Length, value => value.Value) : [];
         listCountedTypes = listCountedTypes.ToDictionary(value => value.Key - parameters.Length, value => value.Value);
@@ -138,14 +143,13 @@ public static partial class ParameterValues
         var flagIndex = Array.FindIndex(parameters, parameter => parameter.Name == "_OFlag");
         var omittedOpenMode = modeIndex >= 0 && flagIndex >= 0 &&
             Regex.IsMatch(functionName, @"^_w?s?open$") && flagIndex < arguments.Length &&
-            (ParameterType.ParseHex(arguments[flagIndex].ToString()) & 0x100) == 0;
+            (Argument(flagIndex) & 0x100) == 0;
         var sound = functionName is "PlaySound" or "PlaySoundA" or "PlaySoundW" or "sndPlaySoundA" or "sndPlaySoundW";
         var soundFlagIndex = functionName.StartsWith("snd", StringComparison.Ordinal) ? 1 : 2;
-        var soundFlags = sound && arguments.Length > soundFlagIndex ?
-            ParameterType.ParseHex(arguments[soundFlagIndex].ToString()) : 0;
+        var soundFlags = sound && arguments.Length > soundFlagIndex ? Argument(soundFlagIndex) : 0;
         var structures = parameters.Select((parameter, index) => index < arguments.Length ?
-            ParameterType.Infer(parameter.Type).Choices.FirstOrDefault(choice => choice.Value ==
-                ParameterType.ParseHex(arguments[index].ToString()))?.Structures : null)
+            ParameterType.Infer(parameter.Type).Choices.FirstOrDefault(choice =>
+                choice.Value == Argument(index))?.Structures : null)
             .FirstOrDefault(types => types is { Length: > 0 });
 
         // A provisional declaration must not hide raw slots whose parameter identities remain unknown.
@@ -154,11 +158,12 @@ public static partial class ParameterValues
         for (var index = 0; index < count; ++index)
         {
             var berArgument = ber.GetValueOrDefault(index);
+            var isFormatted = formatted.TryGetValue(index, out var formatParameter);
             var parameter = rpcArguments.GetValueOrDefault(index) ??
                 auditArguments.Parameters.GetValueOrDefault(index) ??
                 berArgument?.Parameter ?? listed.GetValueOrDefault(index) ??
                 (index < parameters.Length ? parameters[index] :
-                formatted.GetValueOrDefault(index) ?? new ApiParameter($"arg{index}", ""));
+                formatParameter ?? new ApiParameter($"arg{index}", ""));
             if (avi && index >= 4 && index < 4 + aviObserved * 2)
                 parameter = (index & 1) == 0 ? new($"streams[{(index - 4) / 2}]", "PAVISTREAM") :
                     new($"options[{(index - 5) / 2}]", "LPAVICOMPRESSOPTIONS");
@@ -168,17 +173,16 @@ public static partial class ParameterValues
             var (name, type) = parameter;
             var runtimeLayout = runtimeLayouts.GetValueOrDefault(index);
             if (runtimeLayout is not null) type = runtimeLayout.Name + (type.EndsWith('&') ? "&" : "");
-            ulong? value = index < arguments.Length ?
-                ParameterType.ParseHex(arguments[index].ToString()) : null;
+            ulong? value = index < arguments.Length ? Argument(index) : null;
             var array = runtimeLayout is { Kind: "Array" } ? runtimeLayout :
                 ApiMetadata.Type(type) is { Kind: "Array" } arrayLayout ? arrayLayout : null;
             var captured = input.GetValueOrDefault((uint)index, []);
+            var capturedOutput = output.GetValueOrDefault((uint)index, []);
             if (functionName == "AddMRUStringW" && index == 1 && captured.Any(value => value.Kind == (int)ValueKind.Bytes))
                 type = "const void *";
             if (sound && index == 0 && (soundFlags & 4) != 0 && (soundFlags & 0x40004) != 0x40004)
                 type = "const void *";
-            var aggregate = managed && !captured.Any(value => value.Kind == (int)ValueKind.Scalar) ?
-                captured.FirstOrDefault(value => value.Kind == (int)ValueKind.Bytes && value.OriginalBytes > 8) : null;
+            var aggregate = ManagedAggregate(captured);
             var structureValue = runtimeLayout is { Kind: "Structure" or "Union" } && !type.EndsWith('&');
             var property = new ParameterProperty
             {
@@ -198,23 +202,19 @@ public static partial class ParameterValues
                 rows.Add(property);
                 continue;
             }
-            var scannedScalar = functionName.Contains("scanf", StringComparison.OrdinalIgnoreCase) &&
-                formatted.ContainsKey(index) && Regex.IsMatch(type,
-                    @"^(?:U?Int(?:8|16|32|64)|Float(?:32|64)) \*$|^void \*\*$");
-            var scannedBuffer = functionName.Contains("scanf", StringComparison.OrdinalIgnoreCase) &&
-                (name.StartsWith("characters[", StringComparison.Ordinal) ||
-                    name.StartsWith("buffer[", StringComparison.Ordinal));
+            var scannedScalar = scanDisplay && isFormatted && Regex.IsMatch(type,
+                @"^(?:U?Int(?:8|16|32|64)|Float(?:32|64)) \*$|^void \*\*$");
+            var scannedBuffer = scanDisplay && IsScanBuffer(name);
             if (type == "PSID" && (audit || functionName == "AuthzReportSecurityEventFromParams" ||
-                captured.Any(value => (value.Flags & (uint)ValueFlags.SidData) != 0)))
+                captured.Any(value => value.HasAny(ValueFlags.SidData))))
                 AddNetApiSid(property, captured.FirstOrDefault(), null);
             else if (berArgument is not null)
-                AddBerMemory(property, berArgument, captured, output.GetValueOrDefault((uint)index, []));
-            else if (formatted.ContainsKey(index) && name.StartsWith("count[", StringComparison.Ordinal))
-                AddFormatCount(property, type, captured, output.GetValueOrDefault((uint)index, []));
-            else if (formatted.ContainsKey(index) && name.StartsWith("counted[", StringComparison.Ordinal))
+                AddBerMemory(property, berArgument, captured, capturedOutput);
+            else if (isFormatted && name.StartsWith("count[", StringComparison.Ordinal))
+                AddFormatCount(property, type, captured, capturedOutput);
+            else if (isFormatted && name.StartsWith("counted[", StringComparison.Ordinal))
                 AddCountedFormatString(property, type, captured, countedTypes.GetValueOrDefault(index));
-            else AddMemory(property, input.GetValueOrDefault((uint)index, []),
-                output.GetValueOrDefault((uint)index, []),
+            else AddMemory(property, captured, capturedOutput,
                 ApiMetadata.Type(type) is { Kind: "Pointer", Element: "void" or "VOID" } ? structures : null,
                 scannedScalar || scannedBuffer ? new("Bytes", 0, "Raw capture") :
                     index == argumentList && type == "va_list" ? new("Bytes", 0, "Raw argument window") :
@@ -223,8 +223,8 @@ public static partial class ParameterValues
                 scalarLayout: structureValue);
 
             // Family-independent route fields remain visible when the argument has no concrete structure type.
-            if (call.Text("module").Equals("rtm.dll", StringComparison.OrdinalIgnoreCase) &&
-                ApiMetadata.Structure(type) is null &&
+            var layout = ApiMetadata.Structure(type);
+            if (module.Equals("rtm.dll", StringComparison.OrdinalIgnoreCase) && layout is null &&
                 (index == 1 && functionName is ("RtmAddRoute" or "RtmDeleteRoute") ||
                  index == 2 && functionName == "RtmBlockDeleteRoutes"))
                 foreach (var field in captured.Where(value => value.MemberOffset >= 0))
@@ -233,29 +233,27 @@ public static partial class ParameterValues
             // Sound names remain text when the capture limit cuts off their terminator.
             if (sound && index == 0 && type != "const void *")
                 foreach (var child in property.Children)
-                    if (child.InputMemory is { Kind: 0 or 1 } text)
+                    if (child.InputMemory is { Kind: (int)ValueKind.Bytes or (int)ValueKind.Utf16 } text)
                     {
                         child.InputLabel = QuotedText(text);
                         child.Children.Clear();
                     }
 
             // A formatter's local string contract also identifies a precision-limited, unterminated prefix as text.
-            if (formatted.ContainsKey(index) && !functionName.Contains("scanf", StringComparison.OrdinalIgnoreCase) &&
+            if (isFormatted && !scanDisplay &&
                 type is "char *" or "wchar_t *")
                 foreach (var child in property.Children)
-                    if (child.InputMemory is { Kind: 0 or 1 } text)
+                    if (child.InputMemory is { Kind: (int)ValueKind.Bytes or (int)ValueKind.Utf16 } text)
                         child.InputLabel = QuotedText(text, type == "wchar_t *");
             if (scannedScalar && !name.StartsWith("count[", StringComparison.Ordinal))
-                AddScannedValue(property, type, captured, output.GetValueOrDefault((uint)index, []));
-            var layout = ApiMetadata.Structure(type);
-            if (berArgument is null && layout is not null && !captured.Concat(output.GetValueOrDefault((uint)index, []))
-                .Any(value => (value.Flags & (uint)(ValueFlags.LdapData | ValueFlags.SyncAllData |
-                    ValueFlags.ReplicaData)) != 0) && !property.Children.Any(child =>
-                child.TypeName == layout.Name || child.TypeName == layout.Name + "[]"))
+                AddScannedValue(property, type, captured, capturedOutput);
+            if (berArgument is null && layout is not null && !captured.Concat(capturedOutput)
+                .Any(value => value.HasAny(ValueFlags.LdapData | ValueFlags.SyncAllData | ValueFlags.ReplicaData)) &&
+                !property.Children.Any(child => child.TypeName == layout.Name || child.TypeName == layout.Name + "[]"))
             {
                 if (ApiMetadata.Type(type)?.Kind is "Structure" or "Union" && layout.Size is > 0 and <= 8)
                 {
-                    var inline = value.HasValue ? new MemorySnapshot(0, 0, (ulong)layout.Size,
+                    var inline = value.HasValue ? new MemorySnapshot((int)ValueKind.Bytes, 0, (ulong)layout.Size,
                         BitConverter.GetBytes(value.Value)[..layout.Size]) : null;
                     AddFields(property, layout, inline, null);
                 }
@@ -269,75 +267,77 @@ public static partial class ParameterValues
         if (auditArguments.Captured < auditArguments.Requested)
             rows.Add(new()
             {
-                Name = $"audit[{auditArguments.Captured}…{auditArguments.Requested - 1}]", Parameter = -3,
+                Name = $"audit[{auditArguments.Captured}…{auditArguments.Requested - 1}]",
                 SignatureType = new("AUDIT_PARAM_TYPE"), InputLabel = "<not captured>"
             });
         if (aviStreams > aviObserved)
             rows.Add(new()
             {
-                Name = $"streams[{aviObserved}…{aviStreams - 1}]", Parameter = -3,
+                Name = $"streams[{aviObserved}…{aviStreams - 1}]",
                 SignatureType = new("PAVISTREAM, LPAVICOMPRESSOPTIONS"), InputLabel = "<not captured>"
             });
         var returned = breakpoint || call.Decimal("durationUs", -1) >= 0 &&
-            (call.Number("flags") & (long)(EventFlags.Unwound | EventFlags.Continuation)) == 0;
+            (flags & (EventFlags.Unwound | EventFlags.Continuation)) == 0;
         var returnValue = ParameterType.ParseHex(call.Text("result", "0x0"));
         var returnSnapshots = output.GetValueOrDefault(uint.MaxValue, []);
-        var returnAggregate = managed && !returnSnapshots.Any(value => value.Kind == (int)ValueKind.Scalar) ?
-            returnSnapshots.FirstOrDefault(value => value.Kind == (int)ValueKind.Bytes && value.OriginalBytes > 8) : null;
-        var returnStructure = returnAggregate is not null ||
-            runtimeResult is { Kind: "Structure" or "Union" } && !resultType.EndsWith('&') ||
+        var returnAggregate = ManagedAggregate(returnSnapshots);
+        var scalarResult = runtimeResult is { Kind: "Structure" or "Union" } && !resultType.EndsWith('&');
+        var returnStructure = returnAggregate is not null || scalarResult ||
             ApiMetadata.Type(resultType)?.Kind is "Structure" or "Union";
+        var voidResult = resultType is "void" or "VOID";
+        var inferredResult = ParameterType.Infer(resultType);
         var result = new ParameterProperty
         {
-            Name = "$return", Parameter = -1,
+            Name = "$return", Parameter = ParameterProperty.ReturnSlot,
             SignatureType = returnSnapshots.Any(value => value.Kind == (int)ValueKind.ManagedArray) ?
-                new(resultType, Kind: "Pointer") : ParameterType.Infer(resultType),
-            Output = returned && !returnStructure && resultType != "void" && resultType != "VOID" ? returnValue : null,
-            OutputLabel = resultType is "void" or "VOID" ? "<void>" : returned ?
+                new(resultType, Kind: "Pointer") : inferredResult,
+            Output = returned && !returnStructure && !voidResult ? returnValue : null,
+            OutputLabel = voidResult ? "<void>" : returned ?
                 returnAggregate is not null ? $"<{returnAggregate.OriginalBytes}-byte value>" :
                 returnStructure ? "<structure>" : null : "<not observed>",
             EditedValue = returnValue,
-            Editable = breakpoint && !returnStructure && resultType is not "void" and not "VOID",
-            Hex = ParameterType.Infer(resultType).Kind is not "Float32" and not "Float64"
+            Editable = breakpoint && !returnStructure && !voidResult,
+            Hex = inferredResult.Kind is not "Float32" and not "Float64"
         };
-        AddMemory(result, [], output.GetValueOrDefault(uint.MaxValue, [])
-            .Where(value => value.Kind != (int)ValueKind.Stack).ToList(),
-            declaredLayout: runtimeResult, scalarLayout: runtimeResult is { Kind: "Structure" or "Union" } &&
-                !resultType.EndsWith('&'));
+        AddMemory(result, [], returnSnapshots.FindAll(static value => value.Kind != (int)ValueKind.Stack),
+            declaredLayout: runtimeResult, scalarLayout: scalarResult);
 
         // Referenced ANSI return values retain their declared string type and bounded text.
         if (ApiMetadata.Type(resultType) is { Kind: "Pointer", Element: "char" or "CHAR" })
             foreach (var child in result.Children)
                 if (child.OutputMemory is { Kind: (int)ValueKind.Bytes } text &&
-                    (text.Flags & (uint)ValueFlags.ReferencedData) != 0)
+                    text.HasAny(ValueFlags.ReferencedData))
                 {
                     child.SignatureType = new(resultType, Kind: "Pointer");
                     child.OutputLabel = QuotedText(text);
                     child.Children.Clear();
                 }
+        var comResult = module.Equals("COM", StringComparison.OrdinalIgnoreCase);
         if (returnStructure && result.Children.Count == 0 && ApiMetadata.Structure(resultType) is { } returnLayout)
         {
-            var inline = returned && !call.Text("module").Equals("COM", StringComparison.OrdinalIgnoreCase) &&
-                returnLayout.Size is > 0 and <= 8 ? new MemorySnapshot(0, 0, (ulong)returnLayout.Size,
-                    BitConverter.GetBytes(returnValue)[..returnLayout.Size]) : null;
+            var inline = returned && !comResult &&
+                returnLayout.Size is > 0 and <= 8 ? new MemorySnapshot((int)ValueKind.Bytes, 0,
+                    (ulong)returnLayout.Size, BitConverter.GetBytes(returnValue)[..returnLayout.Size]) : null;
             AddSnapshot(result, null, inline, returnLayout);
         }
-        if (breakpoint && returnStructure && call.Text("module").Equals("COM", StringComparison.OrdinalIgnoreCase))
+        if (breakpoint && returnStructure && comResult)
             result.Children.Add(new()
             {
                 Name = "Return buffer", SignatureType = new(resultType + " *", Kind: "Pointer"),
                 Level = 1, Output = returnValue
             });
         rows.Add(result);
+        var lastError = (ulong)call.Number("error");
         rows.Add(new()
         {
-            Name = "LastError", SignatureType = new("UInt32", 32), Parameter = -2,
-            Output = returned ? (ulong)call.Number("error") : null, OutputLabel = returned ? null : "<not observed>",
-            EditedValue = (ulong)call.Number("error"), Editable = breakpoint, Hex = false
+            Name = "LastError", SignatureType = new("UInt32", 32), Parameter = ParameterProperty.LastErrorSlot,
+            Output = returned ? lastError : null, OutputLabel = returned ? null : "<not observed>",
+            EditedValue = lastError, Editable = breakpoint, Hex = false
         });
         if (!breakpoint) AddAsyncCompletion(rows, call, completionOutput);
         AddRpcValues(rows, call);
-        var stacks = input.GetValueOrDefault(uint.MaxValue, []).Where(value => value.Kind == 5).ToList();
+        var stacks = input.GetValueOrDefault(uint.MaxValue, [])
+            .FindAll(static value => value.Kind == (int)ValueKind.Stack);
         if (stacks.Count > 0)
         {
             var stack = new ParameterProperty { Name = "Call stack", SignatureType = new("Stack") };
@@ -359,14 +359,31 @@ public static partial class ParameterValues
                 });
                 stack.Children.Add(row);
             }
-            if (stacks.Any(value => (value.Flags & 1) != 0)) stack.InputLabel = "Partial stack";
+            if (stacks.Any(value => value.HasAny(ValueFlags.Truncated))) stack.InputLabel = "Partial stack";
             rows.Add(stack);
         }
         return rows;
     }
 
+    private static bool IsModule(string module, string name) =>
+        System.IO.Path.GetFileName(module).Equals(name, StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsScanBuffer(string name) => name.StartsWith("characters[", StringComparison.Ordinal) ||
+        name.StartsWith("buffer[", StringComparison.Ordinal);
+
+    private static ulong RecordedExtent(MemorySnapshot? input, MemorySnapshot? output) =>
+        Math.Max(input?.OriginalBytes ?? 0, output?.OriginalBytes ?? 0);
+
+    private static (List<MemorySnapshot>, List<MemorySnapshot>) FilterSnapshots(List<MemorySnapshot> inputs,
+        List<MemorySnapshot> outputs, Predicate<MemorySnapshot> match) =>
+        (inputs.FindAll(match), outputs.FindAll(match));
+
+    private static (MemorySnapshot?, MemorySnapshot?) FirstSnapshots(List<MemorySnapshot> inputs,
+        List<MemorySnapshot> outputs, Predicate<MemorySnapshot> match) => (inputs.Find(match), outputs.Find(match));
+
     private static Dictionary<uint, List<MemorySnapshot>> ReadSnapshots(JsonElement call, string name) =>
-        call.Items(name).Where(value => value.Number("kind") is not 15 and not 16)
+        call.Items(name).Where(static value =>
+            (ValueKind)value.Number("kind") is not (ValueKind.RpcCall or ValueKind.RpcValue))
             .GroupBy(value => (uint)value.Number("parameter"))
             .ToDictionary(group => group.Key, group => group.Select(MemorySnapshot.FromJson).ToList());
 
@@ -400,15 +417,19 @@ public static partial class ParameterValues
         return name.Success ? (name.Value, declaration[..name.Index].Trim()) : ($"arg{index}", "");
     }
 
+    private static bool IsReplica(uint flags) =>
+        ((ValueFlags)flags & (ValueFlags.LdapData | ValueFlags.ReplicaData)) == ValueFlags.ReplicaData;
+
     private static void AddMemory(ParameterProperty parent, List<MemorySnapshot> inputs, List<MemorySnapshot> outputs,
         string[]? structures = null, TypeLayout? declaredLayout = null,
         Dictionary<int, ApiParameter>? elementTypes = null, Dictionary<int, List<string>>? countedTypes = null,
         bool scalarLayout = false)
     {
         TypeLayout? Layout(MemorySnapshot? sample) => sample is { ReplicaType: >= 0 and < 12 } &&
-            (sample.Flags & (128 | 512)) == 512 ? ReplicaLayout(sample.ReplicaType) :
-            (sample?.Kind is 0 or 12 || scalarLayout && sample?.Kind == 2) && declaredLayout is not null ?
-            declaredLayout : sample is null || structures is null ? null :
+            IsReplica(sample.Flags) ? ReplicaLayout(sample.ReplicaType) :
+            declaredLayout is not null && (sample?.Kind is (int)ValueKind.Bytes or (int)ValueKind.ManagedArray ||
+                scalarLayout && sample?.Kind == (int)ValueKind.Scalar) ? declaredLayout :
+            sample is null || structures is null ? null :
             structures.Select(ApiMetadata.Structure).Where(type => type is not null &&
                 (ulong)type.Size <= sample.OriginalBytes).OrderByDescending(type => type!.Size).FirstOrDefault();
 
@@ -416,77 +437,81 @@ public static partial class ParameterValues
         AddAutomationArrays(parent, inputs, outputs);
         AddPropertyVectors(parent, inputs, outputs);
         AddAutomationReferences(parent, inputs, outputs);
-        AddLdapModifications(parent, inputs, outputs);
-        AddLdapControls(parent, inputs, outputs);
-        AddLdapBerValues(parent, inputs, outputs);
-        AddLdapBerArrays(parent, inputs, outputs);
+        AddLdapValues(parent, inputs, outputs);
         AddEtwBuffers(parent, inputs, outputs);
         AddNetApiRecords(parent, inputs, outputs);
         AddSyncAllErrors(parent, inputs, outputs);
         AddAuthzAuditParameters(parent, inputs);
         AddAuthzAccessRequest(parent, inputs);
         AddSecurityDescriptors(parent, inputs, outputs);
-        var stringsBefore = inputs.Where(value => (value.Flags & 64) != 0).ToList();
-        var stringsAfter = outputs.Where(value => (value.Flags & 64) != 0).ToList();
-        inputs = inputs.Where(value => value.Kind is not (8 or 9 or 10 or 11) && (value.Flags & 480) == 0 &&
-            value.Structure.Length == 0 && value.EtwFormat < 0 && value.SecurityPart < 0 &&
-            value.AuditPart < 0).ToList();
-        outputs = outputs.Where(value => value.Kind is not (8 or 9 or 10 or 11) && (value.Flags & 480) == 0 &&
-            value.Structure.Length == 0 && value.EtwFormat < 0 && value.SecurityPart < 0 &&
-            value.AuditPart < 0).ToList();
+
+        // Specialized records have their own decoders. Preserve capture order within each remaining group.
+        static (List<MemorySnapshot>, List<MemorySnapshot>, List<MemorySnapshot>) Partition(List<MemorySnapshot> values)
+        {
+            const ValueFlags special = ValueFlags.AutomationElement | ValueFlags.StringArrayElement |
+                ValueFlags.LdapData | ValueFlags.SyncAllData;
+            List<MemorySnapshot> regions = [], members = [], strings = [];
+            foreach (var value in values)
+            {
+                if (value.HasAny(ValueFlags.StringArrayElement)) strings.Add(value);
+                if ((ValueKind)value.Kind is ValueKind.SafeArray or ValueKind.SafeArrayData or
+                    ValueKind.PropertyVector or ValueKind.PropertyVectorData || value.HasAny(special) ||
+                    value.Structure.Length != 0 || value.EtwFormat >= 0 || value.SecurityPart >= 0 ||
+                    value.AuditPart >= 0) continue;
+                (value.MemberOffset < 0 ? regions : members).Add(value);
+            }
+            return (regions, members, strings);
+        }
 
         // Match snapshots by kind and occurrence; one parameter can reference several captured regions.
-        var membersBefore = inputs.Where(value => value.MemberOffset >= 0).ToList();
-        var membersAfter = outputs.Where(value => value.MemberOffset >= 0).ToList();
-        inputs = inputs.Where(value => value.MemberOffset < 0).ToList();
-        outputs = outputs.Where(value => value.MemberOffset < 0).ToList();
+        (inputs, var membersBefore, var stringsBefore) = Partition(inputs);
+        (outputs, var membersAfter, var stringsAfter) = Partition(outputs);
         var used = new HashSet<int>();
         foreach (var before in inputs)
         {
             var index = 0;
             while (index < outputs.Count && (used.Contains(index) || outputs[index].Kind != before.Kind)) ++index;
-            if (index == outputs.Count) index = -1;
-            if (index >= 0) used.Add(index);
-            AddSnapshot(parent, before, index >= 0 ? outputs[index] : null, Layout(before));
+            if (index < outputs.Count) used.Add(index);
+            AddSnapshot(parent, before, outputs.ElementAtOrDefault(index), Layout(before));
         }
 
         // Expand typed allocations without reading beyond the returned buffer's captured bytes.
         TypeLayout? allocated = null;
-        if (outputs.Any(value => value.Kind == 2) && ApiMetadata.Type(parent.SignatureType.Name) is
+        if (outputs.Any(value => value.Kind == (int)ValueKind.Scalar) && ApiMetadata.Type(parent.SignatureType.Name) is
             { Kind: "Pointer", Element: { } pointerName } && ApiMetadata.Type(pointerName) is
             { Kind: "Pointer", Element: { } allocatedElementName } &&
             ApiMetadata.Type(allocatedElementName) is { Size: > 0 } allocatedElement)
         {
-            var buffer = outputs.FirstOrDefault(value => value.Kind == 0);
+            var buffer = outputs.FirstOrDefault(value => value.Kind == (int)ValueKind.Bytes);
             if (buffer is not null && buffer.OriginalBytes > (ulong)allocatedElement.Size &&
                 buffer.OriginalBytes % (uint)allocatedElement.Size == 0)
-                allocated = new("Array", (int)Math.Min(buffer.OriginalBytes, int.MaxValue),
-                    (allocatedElement.Name ?? allocatedElementName) + "[]", allocatedElementName,
-                    (int)Math.Min(buffer.OriginalBytes / (uint)allocatedElement.Size, int.MaxValue));
+                allocated = CapturedArray(allocatedElementName, allocatedElement.Size, buffer.OriginalBytes,
+                    (allocatedElement.Name ?? allocatedElementName) + "[]");
         }
         for (var index = 0; index < outputs.Count; ++index)
             if (!used.Contains(index)) AddSnapshot(parent, null, outputs[index],
-                outputs[index].Kind == 0 ? allocated ?? Layout(outputs[index]) : Layout(outputs[index]));
+                (outputs[index].Kind == (int)ValueKind.Bytes ? allocated : null) ?? Layout(outputs[index]));
 
         // Counted strings remain associated with their captured pointer-array elements.
         foreach (var index in stringsBefore.Concat(stringsAfter).Select(value => value.ElementIndex).Distinct())
         {
-            var before = stringsBefore.Where(value => value.ElementIndex == index).ToList();
-            var after = stringsAfter.Where(value => value.ElementIndex == index).ToList();
+            var (before, after) = FilterSnapshots(stringsBefore, stringsAfter, value => value.ElementIndex == index);
             var element = parent.Children.SelectMany(value => value.Children)
                 .FirstOrDefault(value => value.Name == $"[{index}]") ?? parent;
-            var scalarBefore = before.FirstOrDefault(value => value.Kind == 2);
-            var scalarAfter = after.FirstOrDefault(value => value.Kind == 2);
+            var inferred = elementTypes?.GetValueOrDefault(index);
+            var (scalarBefore, scalarAfter) = FirstSnapshots(before, after,
+                static value => value.Kind == (int)ValueKind.Scalar);
             if (scalarBefore is not null || scalarAfter is not null)
             {
-                var inferred = elementTypes?.GetValueOrDefault(index);
-                var text = before.Concat(after).FirstOrDefault(value => value.Kind is 0 or 1 && (value.Flags & 8) != 0);
+                var text = before.Concat(after).FirstOrDefault(value =>
+                    value.Kind is (int)ValueKind.Bytes or (int)ValueKind.Utf16 &&
+                    value.HasAny(ValueFlags.ReferencedData));
                 var owner = element;
                 element = new()
                 {
                     Name = inferred is null ? $"Argument [{index}]" : $"[{index}] {inferred.Name}",
                     SignatureType = ParameterType.Infer(inferred?.Type ??
-                        (text is null ? "UInt64" : text.Kind == 1 ? "wchar_t *" : "char *")),
+                        (text is null ? "UInt64" : text.Kind == (int)ValueKind.Utf16 ? "wchar_t *" : "char *")),
                     InputMemory = scalarBefore, OutputMemory = scalarAfter,
                     Input = scalarBefore is { Bytes.Length: > 0 and <= 8 } ?
                         MemorySnapshot.Scalar(scalarBefore.Bytes, 0, scalarBefore.Bytes.Length) : null,
@@ -495,26 +520,21 @@ public static partial class ParameterValues
                     Level = owner.Level + 1, Hex = parent.Hex
                 };
                 owner.Children.Add(element);
-                before = before.Where(value => value.Kind != 2).ToList();
-                after = after.Where(value => value.Kind != 2).ToList();
+                (before, after) = FilterSnapshots(before, after, static value => value.Kind != (int)ValueKind.Scalar);
             }
-            if (elementTypes?.GetValueOrDefault(index) is { } count &&
-                count.Name.StartsWith("count[", StringComparison.Ordinal))
+            if (inferred?.Name.StartsWith("count[", StringComparison.Ordinal) == true)
             {
-                AddFormatCount(element, count.Type, before, after);
+                AddFormatCount(element, inferred.Type, before, after);
                 continue;
             }
-            if (elementTypes?.GetValueOrDefault(index) is { } countedString &&
-                countedString.Name.StartsWith("counted[", StringComparison.Ordinal))
+            if (inferred?.Name.StartsWith("counted[", StringComparison.Ordinal) == true)
             {
-                AddCountedFormatString(element, countedString.Type, before, countedTypes?.GetValueOrDefault(index));
+                AddCountedFormatString(element, inferred.Type, before, countedTypes?.GetValueOrDefault(index));
                 continue;
             }
-            if (elementTypes?.GetValueOrDefault(index) is { } scanned &&
-                (scanned.Name.StartsWith("characters[", StringComparison.Ordinal) ||
-                    scanned.Name.StartsWith("buffer[", StringComparison.Ordinal) ||
-                    scanned.Name.StartsWith("scan[", StringComparison.Ordinal) &&
-                    scanned.Type is not ("char *" or "wchar_t *")))
+            if (inferred is { } scanned && (IsScanBuffer(scanned.Name) ||
+                scanned.Name.StartsWith("scan[", StringComparison.Ordinal) &&
+                scanned.Type is not ("char *" or "wchar_t *")))
             {
                 if (scanned.Name.StartsWith("scan[", StringComparison.Ordinal))
                     AddScannedValue(element, scanned.Type, before, after);
@@ -525,9 +545,8 @@ public static partial class ParameterValues
             }
             foreach (var kind in before.Concat(after).Select(value => value.Kind).Distinct())
             {
-                var first = before.Where(value => value.Kind == kind).ToArray();
-                var second = after.Where(value => value.Kind == kind).ToArray();
-                for (var region = 0; region < Math.Max(first.Length, second.Length); ++region)
+                var (first, second) = FilterSnapshots(before, after, value => value.Kind == kind);
+                for (var region = 0; region < Math.Max(first.Count, second.Count); ++region)
                 {
                     var input = first.ElementAtOrDefault(region);
                     var output = second.ElementAtOrDefault(region);
@@ -538,7 +557,8 @@ public static partial class ParameterValues
                         continue;
                     }
                     var declaredElement = ApiMetadata.Type(parent.SignatureType.Name)?.Element;
-                    var counted = (sample.Flags & 32) != 0 || declaredElement == "BSTR" || element.TypeName == "BSTR";
+                    var counted = sample.HasAny(ValueFlags.AutomationElement) ||
+                        declaredElement == "BSTR" || element.TypeName == "BSTR";
                     var declaredText = ApiMetadata.Type(declaredElement ?? "") is
                         { Kind: "Pointer", Element: "char" or "CHAR" or "wchar_t" or "WCHAR" };
                     var text = elementTypes is not null || counted || declaredText;
@@ -560,7 +580,7 @@ public static partial class ParameterValues
         LinkAutomationArrays(parent);
 
         // Associate each referenced region with its structure's pointer field and decode bounded array elements.
-        var replica = inputs.Concat(outputs).FirstOrDefault(value => (value.Flags & 512) != 0);
+        var replica = inputs.Concat(outputs).FirstOrDefault(value => value.HasAny(ValueFlags.ReplicaData));
         var structure = replica is null ? ApiMetadata.Structure(parent.SignatureType.Name) : Layout(replica);
         if (structure is null) return;
         if (parent.Children.Count == 0 && (membersBefore.Count > 0 || membersAfter.Count > 0))
@@ -585,24 +605,22 @@ public static partial class ParameterValues
                 owner = parent.Children.FirstOrDefault(value => value.TypeName == structure.Name);
             var (property, field) = owner is null ? (null, null) : FindCapturedField(owner, elementLayout, position);
             if (property is null || field is null) continue;
-            var before = membersBefore.FirstOrDefault(value => value.MemberOffset == offset);
-            var after = membersAfter.FirstOrDefault(value => value.MemberOffset == offset);
+            var (before, after) = FirstSnapshots(membersBefore, membersAfter, value => value.MemberOffset == offset);
 
             // Replication selectors use these flag bits for their own record types.
-            if (replica is null && (((before?.Flags ?? 0) | (after?.Flags ?? 0)) & 4096) != 0)
+            if (replica is null && (before?.HasAny(ValueFlags.SidData) == true ||
+                after?.HasAny(ValueFlags.SidData) == true))
             {
                 AddNetApiSid(property, before, after);
                 continue;
             }
+            var extent = RecordedExtent(before, after);
             var pointer = ApiMetadata.Type(field.Type);
             TypeLayout? array = null;
             if (pointer is { Kind: "Pointer", Element: { } elementName } &&
                 ApiMetadata.Type(elementName) is { Size: > 0 } element)
             {
-                var length = Math.Max(before?.OriginalBytes ?? 0, after?.OriginalBytes ?? 0);
-                array = elementName == "PctPublicKey" ? element :
-                    new("Array", (int)Math.Min(length, int.MaxValue), elementName + "[]", elementName,
-                    (int)Math.Min(length / (uint)element.Size, int.MaxValue));
+                array = elementName == "PctPublicKey" ? element : CapturedArray(elementName, element.Size, extent);
             }
 
             // A record's class selector types its untyped data pointer with the layout documented for that class.
@@ -610,7 +628,6 @@ public static partial class ParameterValues
                 .Select(value => value.Type.Choices.FirstOrDefault(choice => choice.Structures is { Length: > 0 } &&
                     choice.Value == (value.Input ?? value.Output)))
                 .FirstOrDefault(choice => choice is not null)?.Structures : null;
-            var extent = Math.Max(before?.OriginalBytes ?? 0, after?.OriginalBytes ?? 0);
             if (selected?.FirstOrDefault(name => ApiMetadata.Structure(name) is { } layout &&
                 (ulong)layout.Size <= extent || ApiMetadata.Type(name) is
                     { Kind: "Integer" or "Boolean" or "Enum", Size: > 0 and <= 8 } scalar &&
@@ -622,12 +639,11 @@ public static partial class ParameterValues
             AddSnapshot(property, before, after, array);
             if (array?.Element is "char" or "CHAR" or "wchar_t" or "WCHAR")
             {
-                if (before is not null && (before.Flags & 8) != 0)
-                    property.Children[^1].InputLabel = QuotedText(before);
-                if (after is not null && (after.Flags & 8) != 0)
-                    property.Children[^1].OutputLabel = QuotedText(after);
-                if ((((before?.Flags ?? 0) | (after?.Flags ?? 0)) & 8) != 0)
-                    property.Children[^1].SignatureType = new(field.Type, Kind: "Pointer");
+                var hasInput = before?.HasAny(ValueFlags.ReferencedData) == true;
+                var hasOutput = after?.HasAny(ValueFlags.ReferencedData) == true;
+                if (hasInput) property.Children[^1].InputLabel = QuotedText(before!);
+                if (hasOutput) property.Children[^1].OutputLabel = QuotedText(after!);
+                if (hasInput || hasOutput) property.Children[^1].SignatureType = new(field.Type, Kind: "Pointer");
             }
         }
     }
@@ -654,9 +670,8 @@ public static partial class ParameterValues
     }
 
     private static string QuotedText(MemorySnapshot sample, bool wide = false) =>
-        (sample.Flags & (uint)ValueFlags.Unreadable) != 0 ?
-        "<unreadable>" : "\"" + sample.Text(wide || sample.Kind == (int)ValueKind.Utf16 ?
-            Encoding.Unicode : Encoding.Latin1)
+        sample.HasAny(ValueFlags.Unreadable) ? "<unreadable>" : "\"" +
+        sample.Text(wide || sample.Kind == (int)ValueKind.Utf16 ? Encoding.Unicode : Encoding.Latin1)
             .Replace("\r", "\\r").Replace("\n", "\\n").Replace("\0", "\\0") + "\"" +
         (sample.State.Length > 0 ? " · " + sample.State : "");
 
@@ -668,17 +683,14 @@ public static partial class ParameterValues
         {
             // Runtime strides include padding; the input and output may contain different numbers of elements.
             var stride = Math.Max(sample.ElementSize, Math.Max(input?.ElementSize ?? 0, 1));
-            var bytes = Math.Max(input?.OriginalBytes ?? 0, output?.OriginalBytes ?? 0);
+            var bytes = RecordedExtent(input, output);
             var runtimeElement = layout?.ElementLayout ?? new TypeLayout("Bytes", stride, $"byte[{stride}]");
-            layout = new("Array", (int)Math.Min(bytes, int.MaxValue),
-                layout?.Name ?? parent.TypeName.TrimEnd('&'), runtimeElement.Name,
-                (int)Math.Min(bytes / (uint)stride, int.MaxValue),
-                ElementLayout: runtimeElement with { Size = stride });
+            layout = CapturedArray(runtimeElement.Name, stride, bytes, layout?.Name ?? parent.TypeName.TrimEnd('&'),
+                runtimeElement with { Size = stride });
         }
         // Referenced string data is a separate region from the parameter's counted-string header.
-        const uint ReplicaMask = (uint)(ValueFlags.LdapData | ValueFlags.ReplicaData);
-        if (sample is not null && (sample.Flags & (uint)ValueFlags.ReferencedData) != 0 &&
-            !((sample.Flags & ReplicaMask) == (uint)ValueFlags.ReplicaData && sample.MemberOffset < 0)) layout = null;
+        if (sample is not null && sample.HasAny(ValueFlags.ReferencedData) &&
+            !(IsReplica(sample.Flags) && sample.MemberOffset < 0)) layout = null;
         else layout ??= sample is null ? null : (ValueKind)sample.Kind switch
         {
             ValueKind.FindData => ApiMetadata.Structure("WIN32_FIND_DATAW"),
@@ -694,13 +706,12 @@ public static partial class ParameterValues
         // Counted pointer buffers expand only the completed extent retained in their snapshot.
         if (sample is { Kind: (int)ValueKind.Bytes } && layout?.Kind != "Array" &&
             layout?.Name is not ("SCHEDULE" or "PctPublicKey") &&
-            (sample.Flags & (uint)(ValueFlags.ReferencedData | ValueFlags.ReplicaData)) == 0 &&
+            !sample.HasAny(ValueFlags.ReferencedData | ValueFlags.ReplicaData) &&
             ApiMetadata.Type(parent.SignatureType.Name) is { Kind: "Pointer", Element: { } arrayElement } &&
             ApiMetadata.Type(arrayElement) is { Size: > 0 } arrayType &&
             (layout is null || arrayType.Kind is "Structure" or "Union") &&
             sample.OriginalBytes > (ulong)arrayType.Size && sample.OriginalBytes % (uint)arrayType.Size == 0)
-            layout = new("Array", (int)Math.Min(sample.OriginalBytes, int.MaxValue), arrayElement + "[]", arrayElement,
-                (int)Math.Min(sample.OriginalBytes / (uint)arrayType.Size, int.MaxValue));
+            layout = CapturedArray(arrayElement, arrayType.Size, sample.OriginalBytes);
         var memory = AddCapturedNode(parent,
             parent.Children.Count == 0 ? "* value" : $"* region {parent.Children.Count + 1}",
             new(layout?.Name ?? sample?.TypeName ?? "Structure"),
@@ -755,10 +766,10 @@ public static partial class ParameterValues
             var position = offset + field.Offset / 8;
             if (depth == 0 && type is { Kind: "Array", Element: { } elementName } &&
                 ApiMetadata.Type(elementName) is { Size: > 0 } element &&
-                ((((input?.Flags ?? 0) | (output?.Flags ?? 0)) & (128 | 512)) == 512 ||
+                (IsReplica((input?.Flags ?? 0) | (output?.Flags ?? 0)) ||
                     layout.Name == "PctPublicKey" && field.Name == "pKey"))
             {
-                var extent = Math.Max(input?.OriginalBytes ?? 0, output?.OriginalBytes ?? 0);
+                var extent = RecordedExtent(input, output);
                 var count = extent >= (ulong)position ? (extent - (uint)position) / (uint)element.Size : 0;
                 type = type with { Count = (int)Math.Min(count, int.MaxValue),
                     Size = (int)Math.Min(count * (uint)element.Size, int.MaxValue), Name = elementName + "[]" };
@@ -839,8 +850,8 @@ public static partial class ParameterValues
     private static string Missing(MemorySnapshot? snapshot, int offset, int size)
     {
         if (snapshot is null) return "<not captured>";
-        if ((snapshot.Flags & (uint)ValueFlags.Unreadable) != 0) return "<unreadable>";
-        if ((snapshot.Flags & (uint)ValueFlags.Pending) != 0) return "<pending>";
+        if (snapshot.HasAny(ValueFlags.Unreadable)) return "<unreadable>";
+        if (snapshot.HasAny(ValueFlags.Pending)) return "<pending>";
         var available = Math.Clamp(snapshot.Bytes.Length - offset, 0, size);
         return available == 0 ? "<not captured>" : $"<partial: {available} / {size} bytes>";
     }
@@ -852,6 +863,11 @@ public static partial class ParameterValues
         return new((int)ValueKind.Bytes, snapshot.Flags | (count < size ? (uint)ValueFlags.Truncated : 0u),
             (ulong)size, snapshot.Bytes.AsSpan(offset, count).ToArray());
     }
+
+    // The original extent can exceed both the captured prefix and the layout field range.
+    private static TypeLayout CapturedArray(string? element, int stride, ulong bytes, string? name = null,
+        TypeLayout? elementLayout = null) => new("Array", (int)Math.Min(bytes, int.MaxValue), name ?? element + "[]",
+        element, (int)Math.Min(bytes / (uint)stride, int.MaxValue), ElementLayout: elementLayout);
 
     private static void AddArray(ParameterProperty parent, TypeLayout layout,
         MemorySnapshot? input, MemorySnapshot? output, int offset, int depth)

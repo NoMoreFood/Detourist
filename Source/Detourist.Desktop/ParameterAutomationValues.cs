@@ -19,27 +19,28 @@ public static partial class ParameterValues
         _ => new("Bytes", Kind: "Structure")
     };
 
+    private static void AddField(ParameterProperty owner, string name, ParameterType type,
+        int offset, int size)
+    {
+        var field = Field(owner, name, type, offset, size);
+        if (field.Input is null) field.InputLabel = Missing(owner.InputMemory, offset, size);
+        if (field.Output is null) field.OutputLabel = Missing(owner.OutputMemory, offset, size);
+        owner.Children.Add(field);
+    }
+
     private static void AddAutomationArrays(ParameterProperty parent, List<MemorySnapshot> inputs,
         List<MemorySnapshot> outputs)
     {
-        var beforeDescriptors = inputs.Where(value => value.Kind == (int)ValueKind.SafeArray).ToArray();
-        var afterDescriptors = outputs.Where(value => value.Kind == (int)ValueKind.SafeArray).ToArray();
-        var beforeData = inputs.Where(value => value.Kind == (int)ValueKind.SafeArrayData).ToArray();
-        var afterData = outputs.Where(value => value.Kind == (int)ValueKind.SafeArrayData).ToArray();
+        var (beforeDescriptors, afterDescriptors) = FilterSnapshots(inputs, outputs,
+            static value => value.Kind == (int)ValueKind.SafeArray);
+        var (beforeData, afterData) = FilterSnapshots(inputs, outputs,
+            static value => value.Kind == (int)ValueKind.SafeArrayData);
         var indexes = beforeDescriptors.Concat(afterDescriptors).Select(value => value.ArrayIndex).Distinct().ToArray();
         var count = indexes.Length;
-        ParameterProperty AddField(ParameterProperty owner, string name, ParameterType type, int offset, int size)
-        {
-            var field = Field(owner, name, type, offset, size);
-            if (field.Input is null) field.InputLabel = Missing(owner.InputMemory, offset, size);
-            if (field.Output is null) field.OutputLabel = Missing(owner.OutputMemory, offset, size);
-            owner.Children.Add(field);
-            return field;
-        }
         for (var region = 0; region < count; ++region)
         {
-            var before = beforeDescriptors.FirstOrDefault(value => value.ArrayIndex == indexes[region]);
-            var after = afterDescriptors.FirstOrDefault(value => value.ArrayIndex == indexes[region]);
+            var (before, after) = FirstSnapshots(beforeDescriptors, afterDescriptors,
+                value => value.ArrayIndex == indexes[region]);
             var descriptor = after ?? before;
             if (descriptor is null) continue;
             var array = AddCapturedNode(parent, count == 1 ? "SAFEARRAY" : $"SAFEARRAY [{region}]",
@@ -72,19 +73,18 @@ public static partial class ParameterValues
                     InputLabel = "<not fully captured>", OutputLabel = "<not fully captured>"
                 });
             var arrayIndex = descriptor.ArrayIndex;
-            var input = arrayIndex >= 0 ? beforeData.FirstOrDefault(value => value.ArrayIndex == arrayIndex) :
-                beforeData.ElementAtOrDefault(region);
-            var output = arrayIndex >= 0 ? afterData.FirstOrDefault(value => value.ArrayIndex == arrayIndex) :
-                afterData.ElementAtOrDefault(region);
+            var (input, output) = arrayIndex >= 0 ?
+                FirstSnapshots(beforeData, afterData, value => value.ArrayIndex == arrayIndex) :
+                (beforeData.ElementAtOrDefault(region), afterData.ElementAtOrDefault(region));
             var data = output ?? input;
             if (data is null) continue;
-            var type = AutomationType(data.Flags >> 16);
+            var type = AutomationType(data.Tag);
             var bytes = (int)MemorySnapshot.Scalar(descriptor.Bytes, 4, 4);
             if (bytes <= 0) continue;
             var elements = AddCapturedNode(array, "Elements", new(type.Name + "[]"),
                 input, output, parent.Hex);
             var available = Math.Max(input?.Bytes.Length ?? 0, output?.Bytes.Length ?? 0);
-            var total = Math.Max(input?.OriginalBytes ?? 0, output?.OriginalBytes ?? 0) / (uint)bytes;
+            var total = RecordedExtent(input, output) / (uint)bytes;
             var visible = (int)Math.Min(total, (ulong)Math.Min(Protocol.MaxExpandedElements,
                 (available + (long)bytes - 1) / bytes));
             for (var index = 0; index < visible; ++index)
@@ -127,31 +127,21 @@ public static partial class ParameterValues
             .Select(value => value.ArrayIndex).Distinct().ToArray();
         foreach (var index in indexes)
         {
-            var before = inputs.FirstOrDefault(value => value.Kind == (int)ValueKind.PropertyVector &&
-                value.ArrayIndex == index);
-            var after = outputs.FirstOrDefault(value => value.Kind == (int)ValueKind.PropertyVector &&
-                value.ArrayIndex == index);
+            var (before, after) = FirstSnapshots(inputs, outputs,
+                value => value.Kind == (int)ValueKind.PropertyVector && value.ArrayIndex == index);
             var descriptor = after ?? before;
             if (descriptor is null) continue;
             var vector = AddCapturedNode(parent, indexes.Length == 1 ? "Vector" : $"Vector [{index}]",
                 new("Counted property vector", Kind: "Structure"),
                 before, after);
-            foreach (var (name, fieldType, offset, size) in new[] { ("cElems", new ParameterType("UInt32", 32), 0, 4),
-                ("pElems", new ParameterType("Pointer", Kind: "Pointer"),
-                    ApiMetadata.PointerSize, ApiMetadata.PointerSize) })
-            {
-                var field = Field(vector, name, fieldType, offset, size);
-                if (field.Input is null) field.InputLabel = Missing(before, offset, size);
-                if (field.Output is null) field.OutputLabel = Missing(after, offset, size);
-                vector.Children.Add(field);
-            }
-            var input = inputs.FirstOrDefault(value => value.Kind == (int)ValueKind.PropertyVectorData &&
-                value.ArrayIndex == index);
-            var output = outputs.FirstOrDefault(value => value.Kind == (int)ValueKind.PropertyVectorData &&
-                value.ArrayIndex == index);
+            AddField(vector, "cElems", new("UInt32", 32), 0, 4);
+            AddField(vector, "pElems", new("Pointer", Kind: "Pointer"),
+                ApiMetadata.PointerSize, ApiMetadata.PointerSize);
+            var (input, output) = FirstSnapshots(inputs, outputs,
+                value => value.Kind == (int)ValueKind.PropertyVectorData && value.ArrayIndex == index);
             var sample = output ?? input;
             if (sample is null) continue;
-            var tag = sample.Flags >> 16;
+            var tag = sample.Tag;
             var type = tag switch
             {
                 2 => "SHORT", 3 => "LONG", 4 => "FLOAT", 5 or 7 => "DOUBLE", 6 => "CY", 8 => "BSTR",
@@ -161,9 +151,8 @@ public static partial class ParameterValues
             };
             var layout = ApiMetadata.Type(type);
             if (layout is not { Size: > 0 }) continue;
-            var bytes = Math.Max(input?.OriginalBytes ?? 0, output?.OriginalBytes ?? 0);
-            var array = new TypeLayout("Array", (int)Math.Min(bytes, int.MaxValue), type + "[]", type,
-                (int)Math.Min(bytes / (uint)layout.Size, int.MaxValue));
+            var bytes = RecordedExtent(input, output);
+            var array = CapturedArray(type, layout.Size, bytes);
             var elements = AddCapturedNode(vector, "Elements", new(type + "[]"),
                 input, output, parent.Hex);
             AddArray(elements, array, input, output, 0, 0);
@@ -222,21 +211,19 @@ public static partial class ParameterValues
             var descriptor = (array.OutputMemory ?? array.InputMemory)!;
             var elements = array.Children.FirstOrDefault(value => value.Name == "Elements");
             if (elements is null) continue;
-            var before = inputs.Where(value => array.InputMemory is not null &&
-                (value.Flags & (uint)ValueFlags.AutomationElement) != 0 &&
-                value.ArrayIndex == descriptor.ArrayIndex).ToArray();
-            var after = outputs.Where(value => array.OutputMemory is not null &&
-                (value.Flags & (uint)ValueFlags.AutomationElement) != 0 &&
-                value.ArrayIndex == descriptor.ArrayIndex).ToArray();
-            foreach (var key in before.Concat(after).Select(value => (value.ElementIndex, value.Kind)).Distinct())
+            bool Matches(MemorySnapshot value) => value.HasAny(ValueFlags.AutomationElement) &&
+                value.ArrayIndex == descriptor.ArrayIndex;
+            var before = array.InputMemory is null ? [] : inputs.FindAll(Matches);
+            var after = array.OutputMemory is null ? [] : outputs.FindAll(Matches);
+            foreach (var (index, kind) in before.Concat(after).Select(static value =>
+                (value.ElementIndex, value.Kind)).Distinct())
             {
-                if ((descriptor.Flags >> 16) == 71 && key.Kind == (int)ValueKind.PropertyClipboard) continue;
-                var element = elements.Children.FirstOrDefault(value => value.Name == $"[{key.ElementIndex}]");
+                if (descriptor.Tag == 71 && kind == (int)ValueKind.PropertyClipboard) continue;
+                var element = elements.Children.FirstOrDefault(value => value.Name == $"[{index}]");
                 if (element is null) continue;
-                AddAutomationReference(element,
-                    before.FirstOrDefault(value => value.ElementIndex == key.ElementIndex && value.Kind == key.Kind),
-                    after.FirstOrDefault(value => value.ElementIndex == key.ElementIndex && value.Kind == key.Kind),
-                    (int)(descriptor.Flags >> 16));
+                var (input, output) = FirstSnapshots(before, after,
+                    value => value.ElementIndex == index && value.Kind == kind);
+                AddAutomationReference(element, input, output, (int)descriptor.Tag);
             }
         }
     }
@@ -271,7 +258,7 @@ public static partial class ParameterValues
         }
 
         // Indentation follows the final bounded hierarchy, including fields below a moved container.
-        void SetLevels(ParameterProperty owner)
+        static void SetLevels(ParameterProperty owner)
         {
             foreach (var child in owner.Children)
             {

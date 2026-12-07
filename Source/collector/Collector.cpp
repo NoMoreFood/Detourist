@@ -165,9 +165,6 @@ Json Snapshots(const std::vector<std::byte>& payload)
     {
         Value value;
         memcpy(&value, payload.data() + position, sizeof(value));
-        auto stride = value.kind == ValueKind::ManagedArray ? static_cast<uint32_t>(value.originalBytes >> 32) : 0u;
-        if (value.kind == ValueKind::ManagedArray)
-            value.originalBytes = uint64_t{stride} * static_cast<uint32_t>(value.originalBytes);
         position += sizeof(value);
         if (value.capturedBytes > payload.size() - position)
             throw std::runtime_error("The call contains an invalid memory snapshot.");
@@ -177,7 +174,7 @@ Json Snapshots(const std::vector<std::byte>& payload)
             if (value.capturedBytes != sizeof(info)) throw std::runtime_error("Invalid RPC descriptor.");
             memcpy(&info, payload.data() + position, sizeof(info));
             result.push_back({{"parameter", value.parameter}, {"kind", static_cast<uint32_t>(value.kind)},
-                {"flags", value.flags}, {"originalBytes", value.originalBytes}, {"bytes", ""},
+                {"flags", value.flags}, {"originalBytes", value.OriginalSize()}, {"bytes", ""},
                 {"rpc", RpcDescription(info)}});
             position += value.capturedBytes;
             continue;
@@ -215,7 +212,7 @@ Json Snapshots(const std::vector<std::byte>& payload)
         if ((value.flags & LdapData) && parameter == ValueReturnedParameter) parameter = UINT32_MAX;
         Json snapshot{{"parameter", parameter},
             {"kind", static_cast<uint32_t>(value.kind)}, {"flags", value.flags},
-            {"originalBytes", value.originalBytes}, {"bytes", std::move(bytes)}};
+            {"originalBytes", value.OriginalSize()}, {"bytes", std::move(bytes)}};
         if (value.kind == ValueKind::RpcValue)
         {
             snapshot["node"] = rpc.node;
@@ -226,7 +223,7 @@ Json Snapshots(const std::vector<std::byte>& payload)
             snapshot["stride"] = rpc.stride;
             snapshot["address"] = Hex(rpc.address);
         }
-        if (value.kind == ValueKind::ManagedArray) snapshot["elementSize"] = stride;
+        if (value.kind == ValueKind::ManagedArray) snapshot["elementSize"] = value.ManagedElementSize();
         if (value.flags & MemberData) snapshot["memberOffset"] = UnpackMemberOffset(value.parameter) - 1u;
         if (array) snapshot["arrayIndex"] = UnpackMemberOffset(value.parameter);
         if (value.flags & AutomationElement) snapshot["elementIndex"] = value.flags >> ValueDetailShift;
@@ -360,8 +357,6 @@ std::string CallSummary(const CallRow& call)
         {
             Value value;
             memcpy(&value, payload->data() + position, sizeof(value));
-            if (value.kind == ValueKind::ManagedArray)
-                value.originalBytes = (value.originalBytes >> 32) * static_cast<uint32_t>(value.originalBytes);
             position += sizeof(value);
             auto available = payload->size() - position;
             auto bytes = std::min<size_t>(value.capturedBytes, available);
@@ -400,7 +395,7 @@ std::string CallSummary(const CallRow& call)
                 else if ((value.kind == ValueKind::Bytes || value.kind == ValueKind::ManagedArray) &&
                     (!output || snapshots[value.parameter].empty() || snapshots[value.parameter][0] == '<'))
                     text = "[" + std::to_string(value.capturedBytes) + "/" +
-                        std::to_string(value.originalBytes) + " B]";
+                        std::to_string(value.OriginalSize()) + " B]";
                 if (!text.empty() && text != snapshots[value.parameter])
                 {
                     auto& display = values[value.parameter];

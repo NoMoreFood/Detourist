@@ -24,8 +24,7 @@ public static partial class ParameterValues
         if (pointer is null || table is null) return;
         var array = AddCapturedNode(pointer, "Object types", new("OBJECT_TYPE_LIST[]", Kind: "Array"),
             table, null, parent.Hex);
-        AddArray(array, new("Array", (int)Math.Min(table.OriginalBytes, int.MaxValue), "OBJECT_TYPE_LIST[]",
-            "OBJECT_TYPE_LIST", (int)Math.Min(table.OriginalBytes / ObjectTypeListSize, int.MaxValue)), table, null, 0, 0);
+        AddArray(array, CapturedArray("OBJECT_TYPE_LIST", ObjectTypeListSize, table.OriginalBytes), table, null, 0, 0);
         foreach (var guid in inputs.Where(value => value.AuditPart == 7 && value.MemberOffset >= 8))
         {
             var record = array.Children.FirstOrDefault(value => value.Name == $"[{guid.MemberOffset / ObjectTypeListSize}]");

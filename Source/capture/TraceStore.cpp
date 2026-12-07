@@ -1348,8 +1348,6 @@ static void DescribeValues(std::wostringstream& output, const std::vector<std::b
     {
         Value value;
         memcpy(&value, payload.data() + position, sizeof(value));
-        if (value.kind == ValueKind::ManagedArray)
-            value.originalBytes = (value.originalBytes >> 32) * static_cast<uint32_t>(value.originalBytes);
         position += sizeof(value);
         if (value.capturedBytes > payload.size() - position) { output << L"Invalid snapshot\r\n"; return; }
         if (value.kind == ValueKind::RpcCall && value.capturedBytes == sizeof(RpcCallInfo))
@@ -1411,7 +1409,7 @@ static void DescribeValues(std::wostringstream& output, const std::vector<std::b
         }
         else output << L"Parameter " << std::dec << value.parameter;
         output << L": " << std::dec << value.capturedBytes;
-        if (value.originalBytes) output << L" of " << value.originalBytes;
+        if (value.OriginalSize()) output << L" of " << value.OriginalSize();
         output << L" bytes";
         if (value.flags & Truncated) output << L" (truncated)";
         if (value.flags & Unreadable) output << L" (unreadable)";
