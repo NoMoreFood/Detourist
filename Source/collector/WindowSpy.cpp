@@ -234,6 +234,48 @@ WindowSpy::~WindowSpy()
     if (module_) FreeLibrary(module_);
 }
 
+struct SpySecurity
+{
+    SECURITY_DESCRIPTOR descriptor{};
+    alignas(ACL) BYTE access[sizeof(ACL) + 2 * (sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE)]{};
+    alignas(ACL) BYTE label[sizeof(ACL) + sizeof(SYSTEM_MANDATORY_LABEL_ACE) + SECURITY_MAX_SID_SIZE]{};
+    SECURITY_ATTRIBUTES attributes{sizeof(SECURITY_ATTRIBUTES), &descriptor, FALSE};
+
+    explicit SpySecurity(HANDLE process)
+    {
+        // Only the collector and target accounts need access to the hook's shared buffer.
+        HANDLE token = nullptr;
+        Check(OpenProcessToken(process, TOKEN_QUERY, &token), "Read message target token");
+        Handle target(token);
+        auto dacl = reinterpret_cast<ACL*>(access);
+        auto sacl = reinterpret_cast<ACL*>(label);
+        Check(InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) &&
+            InitializeAcl(dacl, sizeof(access), ACL_REVISION) && InitializeAcl(sacl, sizeof(label), ACL_REVISION),
+            "Initialize message security");
+        DWORD size = 0;
+        for (auto account : {GetCurrentProcessToken(), target.get()})
+        {
+            alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+            Check(GetTokenInformation(account, TokenUser, user, sizeof(user), &size) &&
+                AddAccessAllowedAce(dacl, ACL_REVISION, GENERIC_ALL, reinterpret_cast<TOKEN_USER*>(user)->User.Sid),
+                "Grant message access");
+        }
+
+        // Block reads as well as writes from processes below both participants' integrity levels.
+        alignas(TOKEN_MANDATORY_LABEL) BYTE local[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE];
+        alignas(TOKEN_MANDATORY_LABEL) BYTE remote[sizeof(local)];
+        Check(GetTokenInformation(GetCurrentProcessToken(), TokenIntegrityLevel, local, sizeof(local), &size) &&
+            GetTokenInformation(target.get(), TokenIntegrityLevel, remote, sizeof(remote), &size),
+            "Read message integrity levels");
+        auto first = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(local)->Label.Sid;
+        auto second = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(remote)->Label.Sid;
+        auto sid = *GetSidSubAuthority(first, 0) < *GetSidSubAuthority(second, 0) ? first : second;
+        Check(AddMandatoryAce(sacl, ACL_REVISION, 0, SYSTEM_MANDATORY_LABEL_NO_WRITE_UP |
+            SYSTEM_MANDATORY_LABEL_NO_READ_UP, sid) && SetSecurityDescriptorSacl(&descriptor, TRUE, sacl, FALSE) &&
+            SetSecurityDescriptorDacl(&descriptor, TRUE, dacl, FALSE), "Secure message buffer");
+    }
+};
+
 void WindowSpy::Start(DWORD pid, DWORD tid, HWND window, bool children)
 {
     if (buffer_) throw std::runtime_error("Stop message logging before selecting another target.");
@@ -256,31 +298,45 @@ void WindowSpy::Start(DWORD pid, DWORD tid, HWND window, bool children)
                 throw std::runtime_error("The selected window no longer belongs to this target.");
             if (!children) tid = thread;
         }
+        SpySecurity security(process_.get());
         wchar_t name[SpyObjectNameCapacity];
         SpyName(name, pid, L"owner");
-        owner_.reset(CreateMutexW(nullptr, FALSE, name));
-        Check(static_cast<bool>(owner_), "Reserve message target");
-        const auto acquired = WaitForSingleObject(owner_.get(), 0);
-        if (acquired != WAIT_OBJECT_0 && acquired != WAIT_ABANDONED)
+        Handle owner(CreateMutexW(&security.attributes, TRUE, name));
+        const auto ownerError = GetLastError();
+        Check(static_cast<bool>(owner), "Reserve message target");
+        if (ownerError == ERROR_ALREADY_EXISTS)
             throw std::runtime_error("Another Window Spy is already logging this process.");
+        owner_ = std::move(owner);
+
+        // Unhooking can finish asynchronously. Never map an existing section, even when restarting.
         SpyName(name, pid, L"buffer");
-        mapping_.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(SpyBuffer), name));
-        Check(static_cast<bool>(mapping_), "Create message buffer");
+        const auto deadline = GetTickCount64() + SpyBufferLockTimeoutMs;
+        for (;;)
+        {
+            Handle mapping(CreateFileMappingW(INVALID_HANDLE_VALUE, &security.attributes, PAGE_READWRITE,
+                0, sizeof(SpyBuffer), name));
+            const auto mappingError = GetLastError();
+            Check(static_cast<bool>(mapping), "Create message buffer");
+            if (mappingError != ERROR_ALREADY_EXISTS)
+            {
+                mapping_ = std::move(mapping);
+                break;
+            }
+            mapping.reset();
+            if (GetTickCount64() >= deadline) throw std::runtime_error("The message buffer is already in use.");
+            Sleep(1);
+        }
         buffer_ = static_cast<SpyBuffer*>(MapViewOfFile(mapping_.get(), FILE_MAP_READ | FILE_MAP_WRITE,
             0, 0, sizeof(SpyBuffer)));
         Check(buffer_ != nullptr, "Map message buffer");
-        const auto deadline = GetTickCount64() + SpyBufferLockTimeoutMs;
-        while (InterlockedCompareExchange(&buffer_->lock, 1, 0))
-        {
-            if (GetTickCount64() >= deadline) throw std::runtime_error("The message buffer is busy. Try again.");
-            Sleep(1);
-        }
+        InterlockedExchange(&buffer_->lock, 1);
         buffer_->signature = SpySignature;
         buffer_->read = buffer_->write = 0;
         buffer_->dropped = 0;
         buffer_->window = reinterpret_cast<uintptr_t>(window);
         buffer_->children = children;
         buffer_->finished = 0;
+        buffer_->collectorPid = GetCurrentProcessId();
         InterlockedExchange(&buffer_->active, 1);
         InterlockedExchange(&buffer_->lock, 0);
         if (!module_)
@@ -349,7 +405,7 @@ void WindowSpy::RefreshThreads()
                     entry.th32ThreadID));
                 if (!item.hooks[index]) { hookError_ = GetLastError(); break; }
             }
-            if (std::all_of(item.hooks.begin(), item.hooks.end(), [](const auto& hook) { return hook != nullptr; }))
+            if (std::ranges::all_of(item.hooks, [](const auto& hook) { return hook != nullptr; }))
                 threads_.emplace(entry.th32ThreadID, std::move(item));
         } while (Thread32Next(snapshot.get(), &entry));
     }

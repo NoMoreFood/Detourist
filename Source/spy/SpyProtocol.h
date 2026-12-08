@@ -37,6 +37,7 @@ struct SpyBuffer
     uint64_t window;
     uint32_t children;
     volatile LONG finished;
+    DWORD collectorPid;
     SpyMessage messages[SpyCapacity];
 };
 

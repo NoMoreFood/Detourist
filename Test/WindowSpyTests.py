@@ -52,6 +52,12 @@ def check(collector_path, target_path):
             collector.call('spyStart', expected=False, pid=pid, tid=0xffffffff)
             collector.call('spyStart', expected=False, pid=pid, window=hex(0xffffffff))
 
+            # An existing mapping must never receive the selected window's messages.
+            with mmap.mmap(-1, 2 * 1024 * 1024, tagname=f'Local\\Detourist.WindowSpy.{pid}.buffer') as existing:
+                existing[:4] = b'test'
+                error = collector.call('spyStart', expected=False, pid=pid)
+                assert 'already in use' in error and existing[:4] == b'test'
+
             # Sent and returned records preserve native-width parameters, and posted records are distinct.
             collector.call('spyStart', pid=pid, window=hex(window), children=False)
             first = 0xFEDCBA9876543210 if identity['bits'] == 64 else 0xFEDCBA98

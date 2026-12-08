@@ -5,13 +5,21 @@
 
 using namespace Detourist;
 
-SRWLOCK MappingLock = SRWLOCK_INIT;
-HANDLE Mapping = nullptr;
-std::atomic<SpyBuffer*> Buffer = nullptr;
-volatile LONG InitialDrops = 0;
+static SRWLOCK MappingLock = SRWLOCK_INIT;
+static HANDLE Collector = nullptr;
+static SpyBuffer* Buffer = nullptr;
+static volatile LONG InitialDrops = 0;
 std::atomic<BOOL (WINAPI*)(BOOL)> CaptureGuard = nullptr;
 
-void RecordMessage(SpyMessageKind kind, HWND window, UINT message, WPARAM wparam, LPARAM lparam, LRESULT result)
+static void Disconnect()
+{
+    if (Buffer) UnmapViewOfFile(Buffer);
+    if (Collector) CloseHandle(Collector);
+    Buffer = nullptr;
+    Collector = nullptr;
+}
+
+static void RecordMessage(SpyMessageKind kind, HWND window, UINT message, WPARAM wparam, LPARAM lparam, LRESULT result)
 {
     // Reuse the agent's observer guard so inspecting messages does not record the logger's own API calls.
     auto guard = CaptureGuard.load(std::memory_order_acquire);
@@ -30,30 +38,30 @@ void RecordMessage(SpyMessageKind kind, HWND window, UINT message, WPARAM wparam
 
     // Hook callbacks never wait on the viewer or dereference application-owned message parameters.
     const auto error = GetLastError();
-    auto buffer = Buffer.load(std::memory_order_acquire);
-    if (!buffer)
+    if (!TryAcquireSRWLockExclusive(&MappingLock))
     {
-        if (!TryAcquireSRWLockExclusive(&MappingLock))
-        {
-            InterlockedIncrement(&InitialDrops);
-            SetLastError(error);
-            if (guard) guard(observing);
-            return;
-        }
-        buffer = Buffer.load(std::memory_order_acquire);
-        if (!buffer)
-        {
-            wchar_t name[SpyObjectNameCapacity];
-            SpyName(name, GetCurrentProcessId(), L"buffer");
-            Mapping = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name);
-            if (Mapping)
-                buffer = static_cast<SpyBuffer*>(MapViewOfFile(Mapping, FILE_MAP_READ | FILE_MAP_WRITE,
-                    0, 0, sizeof(SpyBuffer)));
-            if (!buffer && Mapping) { CloseHandle(Mapping); Mapping = nullptr; }
-            Buffer.store(buffer, std::memory_order_release);
-        }
-        ReleaseSRWLockExclusive(&MappingLock);
+        InterlockedIncrement(&InitialDrops);
+        SetLastError(error);
+        if (guard) guard(observing);
+        return;
     }
+
+    // A hook DLL can outlive a logging session. Only the collector retains a handle to the named section.
+    if (Buffer && (!Buffer->active || WaitForSingleObject(Collector, 0) != WAIT_TIMEOUT)) Disconnect();
+    if (!Buffer)
+    {
+        wchar_t name[SpyObjectNameCapacity];
+        SpyName(name, GetCurrentProcessId(), L"buffer");
+        if (auto mapping = OpenFileMappingW(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, name))
+        {
+            Buffer = static_cast<SpyBuffer*>(MapViewOfFile(mapping, FILE_MAP_READ | FILE_MAP_WRITE,
+                0, 0, sizeof(SpyBuffer)));
+            CloseHandle(mapping);
+            if (Buffer && Buffer->signature == SpySignature)
+                Collector = OpenProcess(SYNCHRONIZE, FALSE, Buffer->collectorPid);
+        }
+    }
+    auto buffer = Buffer;
     if (buffer && buffer->signature == SpySignature && InterlockedCompareExchange(&buffer->active, 0, 0))
     {
         if (InitialDrops) InterlockedExchangeAdd(&buffer->dropped, InterlockedExchange(&InitialDrops, 0));
@@ -85,6 +93,10 @@ void RecordMessage(SpyMessageKind kind, HWND window, UINT message, WPARAM wparam
             InterlockedExchange(&buffer->lock, 0);
         }
     }
+
+    // Restricted targets can record without retaining a cached view of an unverifiable session.
+    if (!Collector) Disconnect();
+    ReleaseSRWLockExclusive(&MappingLock);
     SetLastError(error);
     if (guard) guard(observing);
 }
@@ -123,10 +135,6 @@ extern "C" __declspec(dllexport) LRESULT CALLBACK SpyPosted(int code, WPARAM wpa
 
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID)
 {
-    if (reason == DLL_PROCESS_DETACH)
-    {
-        if (auto buffer = Buffer.load(std::memory_order_acquire)) UnmapViewOfFile(buffer);
-        if (Mapping) CloseHandle(Mapping);
-    }
+    if (reason == DLL_PROCESS_DETACH) Disconnect();
     return TRUE;
 }

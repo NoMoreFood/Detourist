@@ -155,9 +155,8 @@ public sealed class WindowSpyWindow : ToolWindow
         var vertical = new GridSplitter { Width = 5, HorizontalAlignment = HorizontalAlignment.Center };
         Grid.SetColumn(vertical, 1);
         inspection.Children.Add(vertical);
-        properties.Columns.Add(Column("PROPERTY", "Name", 155));
-        var value = Column("VALUE", "Value", 130);
-        value.Width = new(1, DataGridLengthUnitType.Star);
+        properties.Columns.Add(Column("PROPERTY", nameof(SpyProperty.Name), 155));
+        var value = Column("VALUE", nameof(SpyProperty.Value), FillColumn);
         var wrapping = new Style(typeof(TextBlock), CellText);
         wrapping.Setters.Add(new Setter(TextBlock.TextWrappingProperty, TextWrapping.Wrap));
         value.ElementStyle = wrapping;
@@ -194,16 +193,16 @@ public sealed class WindowSpyWindow : ToolWindow
         AutomationProperties.SetName(kind, "Message type");
         AutomationProperties.SetName(category, "Message category");
         messageFilter.ToolTip = "Filter message name, code, HWND, TID, parameters or decoded values";
-        messages.Columns.Add(Column("TIME (s)", "Time", 100));
-        messages.Columns.Add(Column("TYPE", "Kind", 65));
-        messages.Columns.Add(Column("HWND", "Window", 100));
-        messages.Columns.Add(Column("TID", "Tid", 65));
-        messages.Columns.Add(Column("MESSAGE", "Name", 200));
-        messages.Columns.Add(Column("CODE", "Code", 75));
-        messages.Columns.Add(Column("WPARAM", "WParam", 130));
-        messages.Columns.Add(Column("LPARAM", "LParam", 130));
-        messages.Columns.Add(Column("RESULT", "ReturnValue", 130));
-        messages.Columns.Add(Column("DECODED", "Decoded", 450));
+        messages.Columns.Add(Column("TIME (s)", nameof(WindowMessage.Time), 100));
+        messages.Columns.Add(Column("TYPE", nameof(WindowMessage.Kind), 65));
+        messages.Columns.Add(Column("HWND", nameof(WindowMessage.Window), 100));
+        messages.Columns.Add(Column("TID", nameof(WindowMessage.Tid), 65));
+        messages.Columns.Add(Column("MESSAGE", nameof(WindowMessage.Name), 200));
+        messages.Columns.Add(Column("CODE", nameof(WindowMessage.Code), 75));
+        messages.Columns.Add(Column("WPARAM", nameof(WindowMessage.WParam), 130));
+        messages.Columns.Add(Column("LPARAM", nameof(WindowMessage.LParam), 130));
+        messages.Columns.Add(Column("RESULT", nameof(WindowMessage.ReturnValue), 130));
+        messages.Columns.Add(Column("DECODED", nameof(WindowMessage.Decoded), 450));
         AddRow(Body, 4, messages);
         AddRow(Body, 5, detail);
         status.Foreground = (Brush)FindResource("MutedBrush");
@@ -257,7 +256,7 @@ public sealed class WindowSpyWindow : ToolWindow
         };
         tree.PreviewMouseRightButtonDown += (_, args) =>
         {
-            if ((args.OriginalSource as FrameworkElement)?.DataContext is SpyNode node) node.Selected = true;
+            if (args.OriginalSource is FrameworkElement { DataContext: SpyNode node }) node.Selected = true;
         };
         refresh.Click += (_, _) => Run(Refresh);
         highlight.Click += (_, _) => Run(Highlight);
@@ -362,9 +361,12 @@ public sealed class WindowSpyWindow : ToolWindow
     private void UpdateScope()
     {
         if (logger is not null) return;
-        scope.ItemsSource = selected is null ? Array.Empty<string>() : selected.Kind == "Window" ?
-            new[] { "Window", "Thread", "Process" } : selected.Kind == "Thread" ?
-            new[] { "Thread", "Process" } : new[] { "Process" };
+        string[] scopes = selected switch
+        {
+            null => [], { Kind: "Window" } => ["Window", "Thread", "Process"],
+            { Kind: "Thread" } => ["Thread", "Process"], _ => ["Process"]
+        };
+        scope.ItemsSource = scopes;
         scope.SelectedIndex = 0;
         UpdateActions();
     }
@@ -454,16 +456,16 @@ public sealed class WindowSpyWindow : ToolWindow
         }
 
         // Application groups keep the window hierarchy scannable without mixing in background threads.
-        List<SpyNode> roots;
+        IEnumerable<SpyNode> groups;
         if (view == 0)
         {
             var source = windows.ToDictionary(item => item.Text("window"));
-            roots = WindowTree(windows).GroupBy(node => node.Pid).Select(group =>
+            groups = WindowTree(windows).GroupBy(node => node.Pid).Select(group =>
             {
                 var process = Node("Process", source[group.First().Window]);
                 process.Children.AddRange(group);
                 return process;
-            }).OrderBy(node => node.ProcessName, StringComparer.OrdinalIgnoreCase).ThenBy(node => node.Pid).ToList();
+            });
         }
         else
         {
@@ -474,20 +476,20 @@ public sealed class WindowSpyWindow : ToolWindow
                 node.Children.AddRange(WindowTree(byThread[node.Tid]));
                 return node;
             }).ToArray();
-            if (view == 2) roots = [.. threadNodes.OrderBy(node => node.ProcessName,
-                StringComparer.OrdinalIgnoreCase).ThenBy(node => node.Tid)];
+            if (view == 2) groups = threadNodes;
             else
             {
                 var byProcess = threadNodes.ToLookup(node => node.Pid);
-                roots = processes.Values.Select(item =>
+                groups = processes.Values.Select(item =>
                 {
                     var node = Node("Process", item);
                     node.Children.AddRange(byProcess[node.Pid]);
                     return node;
-                }).OrderBy(node => node.ProcessName, StringComparer.OrdinalIgnoreCase)
-                    .ThenBy(node => node.Pid).ToList();
+                });
             }
         }
+        var roots = groups.OrderBy(node => node.ProcessName, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(node => view == 2 ? node.Tid : node.Pid).ToList();
         if (search.Length == 0) return roots;
         bool Match(SpyNode node)
         {
