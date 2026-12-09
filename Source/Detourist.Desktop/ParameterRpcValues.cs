@@ -19,11 +19,11 @@ public static partial class ParameterValues
                 (attributes & (long)RpcParameterFlags.Out) != 0 ? "out" : "in";
             var name = (RpcValueType)parameter.Number("typeId") switch
             {
-                RpcValueType.Binding => "RPC binding", RpcValueType.AsyncHandle => "RPC async handle",
-                _ => $"RPC argument {argument - rpc.Number("prefix")}"
+                RpcValueType.Binding => "RPC Binding", RpcValueType.AsyncHandle => "RPC Async Handle",
+                _ => $"RPC Argument {argument - rpc.Number("prefix")}"
             };
             if ((rpc.Number("flags") & (long)RpcCaptureFlags.ObjectProcedure) != 0 &&
-                argument == rpc.Number("prefix")) name = "RPC receiver";
+                argument == rpc.Number("prefix")) name = "RPC Receiver";
             result[argument] = new($"{name} ({direction})", parameter.Text("type"));
         }
         return result;
@@ -34,7 +34,7 @@ public static partial class ParameterValues
         if (!call.TryGetProperty("rpc", out var rpc)) return;
         var descriptor = new ParameterProperty
         {
-            Name = "RPC procedure", SignatureType = new(rpc.Text("syntax")), InputLabel =
+            Name = "RPC Procedure", SignatureType = new(rpc.Text("syntax")), InputLabel =
                 $"{rpc.Text("interface")} v{rpc.Number("major")}.{rpc.Number("minor")} · {rpc.Number("procedure")}",
             OutputLabel = rpc.Text("state") + (rpc.Text("operation") is { Length: > 0 } operation ?
                 " · " + operation : "") + ((rpc.Number("flags") & (long)RpcCaptureFlags.OutputsDeferred) != 0 ?
@@ -73,7 +73,7 @@ public static partial class ParameterValues
                         {
                             RpcValueType.Ansi or RpcValueType.Utf16 => "Text", RpcValueType.Structure => "Structure",
                             RpcValueType.Array => "Buffer", RpcValueType.Pointer => "Pointer",
-                            RpcValueType.Custom => "Custom value", RpcValueType.Union => "Union", _ => "Value"
+                            RpcValueType.Custom => "Custom Value", RpcValueType.Union => "Union", _ => "Value"
                         } : value.Number("offset") == 0 ? "Referent" : $"+0x{value.Number("offset"):X}",
                         SignatureType = type == RpcValueType.Pointer ? new("void *", Kind: "Pointer") :
                             scalar ? ParameterType.Infer(value.Text("rpcType")) : new(value.Text("rpcType")),

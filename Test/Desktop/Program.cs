@@ -396,12 +396,12 @@ public static partial class Program
             }
             sections.SelectedIndex = 1;
             var filters = Elements(settingsWindow).OfType<ComboBox>().Single(element =>
-                System.Windows.Automation.AutomationProperties.GetName(element) == "Capture filter list");
+                System.Windows.Automation.AutomationProperties.GetName(element) == "Capture Filter List");
             filters.SelectedIndex = 2;
             var profile = Elements(settingsWindow).OfType<ComboBox>().Single(element =>
-                System.Windows.Automation.AutomationProperties.GetName(element) == "Noise filter profile");
+                System.Windows.Automation.AutomationProperties.GetName(element) == "Noise Filter Profile");
             profile.SelectedIndex = 1;
-            Elements(settingsWindow).OfType<Button>().Single(button => Equals(button.Content, "Add _profile"))
+            Elements(settingsWindow).OfType<Button>().Single(button => Equals(button.Content, "Add _Profile"))
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             var exclusions = Elements(settingsWindow).OfType<DataGrid>().Single(grid =>
                 grid.ItemsSource is IEnumerable<CaptureGroup> items && items.Any(item => item.Name == "GetLastError"));
@@ -418,7 +418,7 @@ public static partial class Program
             launch.Width = 600;
             await SaveView(launch, "launch-scaled");
             var exitCodes = Elements(launch).OfType<TextBox>().Single(input =>
-                System.Windows.Automation.AutomationProperties.GetName(input) == "Expected exit codes");
+                System.Windows.Automation.AutomationProperties.GetName(input) == "Expected Exit Codes");
             exitCodes.Text = "-1";
             Elements(launch).OfType<Button>().Single(button => Equals(button.Content, "_Launch"))
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -528,19 +528,19 @@ public static partial class Program
             window.ShowMemory(memoryEditor);
             var controls = Elements(memoryEditor).ToArray();
             var count = controls.OfType<TextBox>().First(control =>
-                System.Windows.Automation.AutomationProperties.GetName(control) == "Memory read length");
+                System.Windows.Automation.AutomationProperties.GetName(control) == "Memory Read Length");
             var bytes = controls.OfType<TextBox>().First(control =>
-                System.Windows.Automation.AutomationProperties.GetName(control) == "Memory value");
+                System.Windows.Automation.AutomationProperties.GetName(control) == "Memory Value");
             var memoryType = controls.OfType<ComboBox>().Single();
             count.Text = "592";
-            controls.OfType<Button>().First(button => button.Content.ToString() == "_Read memory")
+            controls.OfType<Button>().First(button => button.Content.ToString() == "_Read Memory")
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             while (memoryEditor.Busy) await Task.Delay(10);
             Require(bytes.Text.Length == 1184, "Live memory inspection did not read the complete structure.");
             var attributes = MemorySnapshot.Scalar(Convert.FromHexString(bytes.Text), 0, 4);
             memoryType.SelectedItem = "UInt32";
             Require(bytes.Text == attributes.ToString(), "Changing memory interpretation discarded its loaded bytes.");
-            controls.OfType<Button>().First(button => button.Content.ToString() == "_Write memory")
+            controls.OfType<Button>().First(button => button.Content.ToString() == "_Write Memory")
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             while (memoryEditor.Busy) await Task.Delay(10);
             Require(controls.OfType<TextBlock>().Any(text => text.Text.Contains("4 bytes written")),
@@ -683,7 +683,7 @@ public static partial class Program
             Require(number.ActualWidth > 100 && editor.ActualWidth <= grid.ActualWidth + 1,
                 "The scaled parameter editor overflows its inspector.");
             Elements(grid).OfType<Button>().First(button =>
-                System.Windows.Automation.AutomationProperties.GetName(button) == "Expand all properties")
+                System.Windows.Automation.AutomationProperties.GetName(button) == "Expand All Properties")
                 .RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             window.UpdateLayout();
             Require(properties.Items.Cast<ParameterProperty>()
@@ -729,7 +729,7 @@ public static partial class Program
                     "A structure return exposed its buffer address instead of its named fields.");
                 await Inspect("ID2D1SolidColorBrush::GetColor", true, true);
                 color = properties.Items.Cast<ParameterProperty>().First(row => row.Parameter == -1);
-                Require(!color.Editable && color.Children.Any(row => row.Name == "Return buffer" &&
+                Require(!color.Editable && color.Children.Any(row => row.Name == "Return Buffer" &&
                     row.Type.Kind == "Pointer" && row.Output is > 0),
                     "A structure breakpoint did not expose its original buffer for memory inspection.");
                 await Inspect("ID2D1Layer::GetSize");
@@ -757,7 +757,7 @@ public static partial class Program
                     row.Parameter == 21 && row.Name.EndsWith("glyphOffsets") && row.Input.HasValue),
                     "The property grid omitted a captured argument beyond the twentieth slot.");
             }
-            grid.Clear("Loading parameters…");
+            grid.Clear("Loading Parameters…");
             Require(properties.Items.Count == 0 && editor.Visibility == Visibility.Collapsed,
                 "Changing calls leaves stale properties or editors visible.");
         }

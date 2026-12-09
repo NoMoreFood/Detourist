@@ -61,7 +61,7 @@ public partial class ParameterGrid : UserControl
         };
     }
 
-    public void Clear(string message = "No parameters loaded")
+    public void Clear(string message = "No Parameters Loaded")
     {
         roots = [];
         identity = null;
@@ -88,9 +88,9 @@ public partial class ParameterGrid : UserControl
         captured = RawCheck.Visibility == Visibility.Visible ? call.Clone() : null;
         RawCheck.IsChecked = showRaw && RawCheck.Visibility == Visibility.Visible;
         roots = ParameterValues.Build(call, breakpoint, leaving, RawCheck.IsChecked == true);
-        if (!IncludeStack) roots.RemoveAll(row => row.Name == "Call stack");
+        if (!IncludeStack) roots.RemoveAll(row => row.Name == "Call Stack");
         identity = nextIdentity;
-        ModeText.Text = breakpoint ? leaving ? "Return breakpoint" : "Entry breakpoint" : "Captured values · read only";
+        ModeText.Text = breakpoint ? leaving ? "Return Breakpoint" : "Entry Breakpoint" : "Captured Values · Read Only";
         InputColumn.Visibility = OutputColumn.Visibility = breakpoint ? Visibility.Collapsed : Visibility.Visible;
         ValueColumn.Visibility = breakpoint ? Visibility.Visible : Visibility.Collapsed;
         TypesCheck.Visibility = breakpoint ? Visibility.Collapsed : Visibility.Visible;
@@ -391,7 +391,7 @@ public partial class ParameterGrid : UserControl
         var selected = Array.Find(choices, choice => choice.Value == value);
         if (selected is null)
         {
-            selected = new("Current value", value);
+            selected = new("Current Value", value);
             choices = [selected, .. choices];
         }
         ChoiceInput.ItemsSource = choices;

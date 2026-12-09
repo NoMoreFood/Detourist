@@ -51,7 +51,7 @@ public static partial class ParameterValues
             var value = ParameterType.ParseHex(arguments[index].ToString());
             if (index > first && value == 0)
             {
-                inferred.Add(index, new("argv end", "void *"));
+                inferred.Add(index, new("argv End", "void *"));
                 if (environment && index + 1 < arguments.Length)
                     inferred.Add(index + 1, new("envp", wide ? "wchar_t **" : "char **"));
                 break;
@@ -344,7 +344,7 @@ public static partial class ParameterValues
         List<MemorySnapshot> inputs, List<MemorySnapshot> outputs)
     {
         // Only a captured completed assignment supplies a scanned scalar value.
-        parent.Children.Insert(0, CapturedScalar(parent, "Scanned value", ParameterType.Infer(pointerType[..^1].Trim()),
+        parent.Children.Insert(0, CapturedScalar(parent, "Scanned Value", ParameterType.Infer(pointerType[..^1].Trim()),
             inputs, outputs, !pointerType.StartsWith("Float", StringComparison.Ordinal)));
     }
 

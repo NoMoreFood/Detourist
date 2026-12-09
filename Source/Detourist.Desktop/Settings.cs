@@ -5,6 +5,13 @@ using System.Text.Json.Serialization;
 
 namespace Detourist.Desktop;
 
+internal static class DisplayText
+{
+    // Keep collector names intact for settings, capture presets and exports.
+    public static string Label(string name) => name.Contains(' ') ?
+        CultureInfo.InvariantCulture.TextInfo.ToTitleCase(name).Replace(" And ", " and ") : name;
+}
+
 public sealed record FilterItem(long Id, string Label, long Target = 0)
 {
     public override string ToString() => Label;
@@ -18,8 +25,8 @@ public sealed record TargetCoverage(long Target, long Pid, string Image, string 
     long InstructionState, long InstalledExports)
 {
     public string Name => Path.GetFileName(Image);
-    public string Engine => (InstructionState)InstructionState == Desktop.InstructionState.Inactive ? "Typed hooks" :
-        (InstructionState)InstructionState == Desktop.InstructionState.Failed ? "Unavailable" : "Broad coverage";
+    public string Engine => (InstructionState)InstructionState == Desktop.InstructionState.Inactive ? "Typed Hooks" :
+        (InstructionState)InstructionState == Desktop.InstructionState.Failed ? "Unavailable" : "Broad Coverage";
     public string NativeSummary => $"{Installed:N0} / {Available:N0}";
     public string Win32Summary => $"{Win32Installed:N0} / {Win32Available:N0}";
     public string ManagedSummary => (ManagedRuntimeState)ManagedState switch
@@ -27,7 +34,7 @@ public sealed record TargetCoverage(long Target, long Pid, string Image, string 
         ManagedRuntimeState.Active => "Active",
         ManagedRuntimeState.Failed => ManagedApis > 0 ? "Partial" : "Unavailable",
         ManagedRuntimeState.Attaching => "Preparing",
-        _ => "Not active"
+        _ => "Not Active"
     };
 
     public static TargetCoverage FromJson(JsonElement target)
@@ -55,6 +62,8 @@ public sealed record ApiInfo(int Id, string Module, string Name, string Paramete
 
 public sealed record CategoryInfo(int Id, string Name, string Description, ulong Mask)
 {
+    public string Label { get; } = DisplayText.Label(Name);
+
     public static CategoryInfo FromJson(JsonElement item) => new((int)item.Number("id"), item.Text("name"),
         item.Text("description"), ulong.Parse(item.Text("mask"), CultureInfo.InvariantCulture));
 }
@@ -63,7 +72,7 @@ public sealed record ColumnLayout(bool Visible, double Width, int Position);
 
 public sealed record NoiseProfileInfo(string Name, string Description, string[] Apis)
 {
-    public override string ToString() => Name;
+    public override string ToString() => DisplayText.Label(Name);
 }
 
 public sealed record LaunchTarget(string Executable, string Arguments, string WorkingDirectory = "",
@@ -161,16 +170,17 @@ public sealed class CaptureSettings
         AllCategories = allCategories;
         Sources = catalog.GroupBy(api => api.Mask).ToDictionary(group => group.Key, group => group.Key switch
         {
-            (ulong)ApiSourceMask.Native => "System API exports",
-            (ulong)ApiSourceMask.Win32 => "Windows API exports",
-            (ulong)ApiSourceMask.Win32u => "Window and graphics system calls",
-            (ulong)ApiSourceMask.Com => "COM and WinRT interfaces",
+            (ulong)ApiSourceMask.Native => "System API Exports",
+            (ulong)ApiSourceMask.Win32 => "Windows API Exports",
+            (ulong)ApiSourceMask.Win32u => "Window and Graphics System Calls",
+            (ulong)ApiSourceMask.Com => "COM and WinRT Interfaces",
             _ => group.First().Name
         });
-        Sources[(ulong)ApiSourceMask.Managed] = ".NET framework methods";
-        Sources[(ulong)ApiSourceMask.DirectSyscalls] = "Direct syscall instructions";
+        Sources[(ulong)ApiSourceMask.Managed] = ".NET Framework Methods";
+        Sources[(ulong)ApiSourceMask.DirectSyscalls] = "Direct Syscall Instructions";
         Categories = categories.ToDictionary(category => category.Mask, category => category.Name);
-        ApiMask = allApis & ~Mask(Sources.Where(source => DisabledSources.Contains(source.Value)));
+        ApiMask = allApis & ~Mask(Sources.Where(source =>
+            DisabledSources.Contains(source.Value, StringComparer.OrdinalIgnoreCase)));
         CategoryMask = allCategories & ~Mask(Categories.Where(category => DisabledCategories.Contains(category.Value)));
     }
 

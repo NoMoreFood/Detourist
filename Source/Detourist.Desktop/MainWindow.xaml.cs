@@ -19,9 +19,9 @@ public partial class MainWindow : Window
     private const int RecentTargetLimit = 8;
     private const int RecentTraceLimit = 10;
     private const int LoadWaitDelayMs = 15;
-    private static readonly FilterItem allProcesses = new(0, "All processes");
-    private static readonly FilterItem allThreads = new(0, "All threads");
-    private static readonly FilterItem allCategories = new(0, "All categories");
+    private static readonly FilterItem allProcesses = new(0, "All Processes");
+    private static readonly FilterItem allThreads = new(0, "All Threads");
+    private static readonly FilterItem allCategories = new(0, "All Categories");
     private readonly DispatcherTimer pollTimer = new() { Interval = TimeSpan.FromMilliseconds(Protocol.UiDebounceMs) };
     private readonly DispatcherTimer searchTimer = new() { Interval = TimeSpan.FromMilliseconds(Protocol.UiDebounceMs) };
     private readonly CaptureSettings settings = CaptureSettings.Load();
@@ -72,7 +72,7 @@ public partial class MainWindow : Window
         CategoryCombo.ItemsSource = new[] { allCategories };
         OrderCombo.ItemsSource = new[]
         {
-            new FilterItem(0, "Newest first"), new FilterItem(1, "Oldest first"), new FilterItem(2, "Slowest first")
+            new FilterItem(0, "Newest First"), new FilterItem(1, "Oldest First"), new FilterItem(2, "Slowest First")
         };
         ProcessCombo.SelectedIndex = ThreadCombo.SelectedIndex = CategoryCombo.SelectedIndex = 0;
         OrderCombo.SelectedIndex = settings.Order == "oldest" ? 1 : 0;
@@ -157,7 +157,7 @@ public partial class MainWindow : Window
                 item.Items("apis").Select(api => api.GetString()!).ToArray())).ToArray();
 
             // Decode signatures and sort search suggestions away from the window's dispatcher.
-            var categoryNames = categories.ToDictionary(item => item.Id, item => item.Name);
+            var categoryNames = categories.ToDictionary(item => item.Id, item => item.Label);
             (catalog, apiNames) = await Task.Run(() =>
             {
                 var apis = hello.Items("catalog").Select(item => ApiInfo.FromJson(item, categoryNames)).ToArray();
@@ -169,11 +169,11 @@ public partial class MainWindow : Window
                 ulong.Parse(hello.Text("allCategories"), CultureInfo.InvariantCulture));
             updating = true;
             SetFilterItems(CategoryCombo, categories.OrderBy(item => item.Name).Select(item =>
-                new FilterItem(item.Id + 1, item.Name)).Prepend(allCategories));
+                new FilterItem(item.Id + 1, item.Label)).Prepend(allCategories));
             updating = false;
             coverageNote = hello.Text("coverage",
                 "Broad coverage discovers APIs at runtime. Universal coverage is incomplete.");
-            ResetSession("", "No capture session");
+            ResetSession("", "No Capture Session");
             StatusText.Text = "Ready · launch a process or open a saved trace";
             pollTimer.Start();
             var argument = Environment.GetCommandLineArgs().Skip(1).FirstOrDefault(File.Exists);
@@ -254,12 +254,12 @@ public partial class MainWindow : Window
         var excluded = settings.ExcludedApis.Length;
         var categoriesOff = BitOperations.PopCount(settings.AllCategories & ~settings.CategoryMask);
         var sourcesOff = BitOperations.PopCount(settings.AllApis & ~settings.ApiMask);
-        if (excluded > 0) limits.Add($"{excluded:N0} {(excluded == 1 ? "API" : "APIs")} excluded");
-        if (categoriesOff > 0) limits.Add($"{categoriesOff} {(categoriesOff == 1 ? "category" : "categories")} off");
-        if (sourcesOff > 0) limits.Add($"{sourcesOff} {(sourcesOff == 1 ? "source" : "sources")} off");
+        if (excluded > 0) limits.Add($"{excluded:N0} {(excluded == 1 ? "API" : "APIs")} Excluded");
+        if (categoriesOff > 0) limits.Add($"{categoriesOff} {(categoriesOff == 1 ? "Category" : "Categories")} Off");
+        if (sourcesOff > 0) limits.Add($"{sourcesOff} {(sourcesOff == 1 ? "Source" : "Sources")} Off");
         var (entry, exit) = live ? (entryApi, exitApi) : (settings.EntryApi, settings.ExitApi);
-        if (entry >= 0) limits.Add("break on entry: " + ApiName(entry));
-        if (exit >= 0) limits.Add("break on return: " + ApiName(exit));
+        if (entry >= 0) limits.Add("Break on Entry: " + ApiName(entry));
+        if (exit >= 0) limits.Add("Break on Return: " + ApiName(exit));
         CaptureFiltersText.Text = "Capture: " + string.Join(" · ", limits);
         CaptureFiltersButton.Visibility = limits.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -297,7 +297,7 @@ public partial class MainWindow : Window
                 new(executable, arguments, workingDirectory, expectedExitCodes), RecentTargetLimit);
             RememberTrace();
             settings.Save();
-            StateText.Text = "STARTING CAPTURE";
+            StateText.Text = "Starting Capture";
             StatusText.Text = "Preparing the target and installing capture hooks…";
         });
     }
@@ -333,7 +333,7 @@ public partial class MainWindow : Window
             await client.Send("attach", request);
             live = true;
             RememberTrace();
-            StateText.Text = "ATTACHING";
+            StateText.Text = "Attaching";
             StatusText.Text = "Attaching to the selected process…";
         });
     }
@@ -367,7 +367,7 @@ public partial class MainWindow : Window
         }
 
         // Finish the previous view before its collector is replaced at the next capture boundary.
-        ResetSession("", "No capture session");
+        ResetSession("", "No Capture Session");
         var previous = client;
         client = replacement;
         if (previous is not null) await previous.DisposeAsync();
@@ -407,7 +407,7 @@ public partial class MainWindow : Window
         if (live || busy || client is null) return;
         var dialog = new OpenFileDialog
         {
-            Title = "Open trace", Filter = "Detourist traces (*.db;*.sqlite)|*.db;*.sqlite|All files|*.*"
+            Title = "Open Trace", Filter = "Detourist Traces (*.db;*.sqlite)|*.db;*.sqlite|All Files|*.*"
         };
         if (dialog.ShowDialog(this) == true) await Run(() => LoadTrace(dialog.FileName));
     }
@@ -417,8 +417,8 @@ public partial class MainWindow : Window
         await SelectCollector(client?.PointerSize ?? 8);
         ResetSession(Path.GetFullPath(path), Path.GetFileName(path));
         loadingSavedTrace = true;
-        StatusText.Text = "Loading trace…";
-        StateText.Text = "SAVED TRACE";
+        StatusText.Text = "Loading Trace…";
+        StateText.Text = "Saved Trace";
         QueueText.Text = WaitText.Text = "—";
         await OpenView();
     }
@@ -437,7 +437,7 @@ public partial class MainWindow : Window
         SessionTitle.Text = title;
         SessionSubtitle.Text = path.Length == 0 ? "Launch or attach a process to capture API calls." : path;
         SessionSubtitle.ToolTip = path.Length == 0 ? null : path;
-        StateText.Text = "IDLE";
+        StateText.Text = "Idle";
         StateDot.Fill = (Brush)FindResource("MutedBrush");
         entryApi = settings.EntryApi;
         exitApi = settings.ExitApi;
@@ -449,8 +449,8 @@ public partial class MainWindow : Window
         traceDiagnostics = [];
         traceSkippedChildren = 0;
         traceThreads = [];
-        CoverageText.Text = path.Length == 0 ? $"{catalog.Length:N0} API signatures · native, COM, WinRT and .NET" :
-            "Waiting for target coverage…";
+        CoverageText.Text = path.Length == 0 ? $"{catalog.Length:N0} API Signatures · Native, COM, WinRT and .NET" :
+            "Waiting for Target Coverage…";
         CoverageText.ToolTip = coverageNote;
         CoverageButton.Visibility = Visibility.Collapsed;
         updating = true;
@@ -493,7 +493,7 @@ public partial class MainWindow : Window
         {
             await client.Send("stop");
             StatusText.Text = "Finishing queued calls and releasing targets…";
-            StateText.Text = "STOPPING";
+            StateText.Text = "Stopping";
         });
     }
 
@@ -513,7 +513,7 @@ public partial class MainWindow : Window
                 // Only a failed status request means the capture service is gone.
                 live = false;
                 ShowError(error.Message);
-                StateText.Text = "CAPTURE STOPPED";
+                StateText.Text = "Capture Stopped";
                 UpdateActions();
                 return;
             }
@@ -525,9 +525,9 @@ public partial class MainWindow : Window
             StatusText.Text = status.Text("message");
             var finished = status.Flag("finished");
             var partial = status.Flag("partial");
-            StateText.Text = finished ? (partial ? "PARTIAL CAPTURE" : "CAPTURE ENDED") :
-                status.Flag("breakpoint") ? "BREAKPOINT" : paused ? "CAPTURE PAUSED" :
-                status.Flag("capturing") ? (partial ? "PARTIAL CAPTURE" : "CAPTURING") : "STARTING CAPTURE";
+            StateText.Text = finished ? (partial ? "Partial Capture" : "Capture Ended") :
+                status.Flag("breakpoint") ? "Breakpoint" : paused ? "Capture Paused" :
+                status.Flag("capturing") ? (partial ? "Partial Capture" : "Capturing") : "Starting Capture";
             StateDot.Fill = (Brush)FindResource(finished ? "MutedBrush" : "AccentBrush");
             var changed = records != status.Number("records");
             var diagnosticsChanged = traceSkippedChildren != status.Number("skippedChildren");
@@ -655,11 +655,11 @@ public partial class MainWindow : Window
             RememberTrace();
             if (traceSkippedChildren > 0)
             {
-                StateText.Text = "PARTIAL CAPTURE";
+                StateText.Text = "Partial Capture";
                 StatusText.Text = $"{traceSkippedChildren:N0} child " +
                     (traceSkippedChildren == 1 ? "process" : "processes") + " skipped · See Coverage for details";
             }
-            else StatusText.Text = "Saved trace · display filters do not change recorded data";
+            else StatusText.Text = "Saved Trace · display filters do not change recorded data";
         }
         catch (Exception error)
         {
@@ -670,7 +670,7 @@ public partial class MainWindow : Window
                 UpdateResults();
                 return;
             }
-            if (loadingSavedTrace) ResetSession("", "No capture session");
+            if (loadingSavedTrace) ResetSession("", "No Capture Session");
             throw;
         }
         finally
@@ -874,20 +874,20 @@ public partial class MainWindow : Window
         EmptyState.Visibility = calls.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         if (database.Length == 0 || filterError.Length > 0)
         {
-            EmptyTitle.Text = database.Length == 0 ? "No trace loaded" : "Filter not understood";
+            EmptyTitle.Text = database.Length == 0 ? "No Trace Loaded" : "Filter Not Understood";
             EmptyMessage.Text = database.Length == 0 ? "Launch, attach, or open a capture database." : filterError;
             ResultsText.Text = "";
             return;
         }
         var ranked = Order == "slowest";
         var waiting = view == 0 && opening == 0 && live;
-        EmptyTitle.Text = waiting ? "Waiting for calls…" : viewComplete ? "No matching calls" :
-            ranked ? "Ranking calls…" : "Loading calls…";
+        EmptyTitle.Text = waiting ? "Waiting for Calls…" : viewComplete ? "No Matching Calls" :
+            ranked ? "Ranking Calls…" : "Loading Calls…";
         EmptyMessage.Text = waiting ? "" : !viewComplete ? ranked && scanned > 0 ? $"{scanned:N0} calls examined" : "" :
             live ? "Waiting for calls that match the display filters." : "No recorded calls match the display filters.";
-        ResultsText.Text = waiting ? "" : !viewComplete ? ranked ? "Ranking…" : $"{calls.Count:N0}+ · indexing…" :
-            ranked ? $"{calls.Count:N0} slowest · {totalCalls:N0} total" :
-            $"{calls.Count:N0} {(Filtered ? "matching" : "shown")} · {totalCalls:N0} total";
+        ResultsText.Text = waiting ? "" : !viewComplete ? ranked ? "Ranking…" : $"{calls.Count:N0}+ · Indexing…" :
+            ranked ? $"{calls.Count:N0} Slowest · {totalCalls:N0} Total" :
+            $"{calls.Count:N0} {(Filtered ? "Matching" : "Shown")} · {totalCalls:N0} Total";
         if (SummaryCheck.IsChecked == true && summaryText.Length > 0 && viewComplete) ResultsText.Text = summaryText;
     }
 
@@ -909,14 +909,14 @@ public partial class MainWindow : Window
             Visibility.Visible : Visibility.Collapsed;
         if (visible.Length == 0)
         {
-            CoverageText.Text = traceDiagnostics.Length > 0 ? "Capture diagnostics available" :
+            CoverageText.Text = traceDiagnostics.Length > 0 ? "Capture Diagnostics Available" :
                 "Target coverage is not available yet";
             return;
         }
         var unsupported = visible.SelectMany(item => item.UnknownExports).Distinct().Count();
         CoverageText.Text = $"Native {visible.Sum(item => item.Installed):N0} · " +
             $"Win32 {visible.Sum(item => item.Win32Installed):N0} · COM {visible.Sum(item => item.ComHooks):N0} · " +
-            $"CLR methods {visible.Sum(item => item.ManagedApis):N0}";
+            $"CLR Methods {visible.Sum(item => item.ManagedApis):N0}";
         var scope = target == 0 && visible.Length > 1 ? "Counts are summed across captured processes. " : "";
         CoverageText.ToolTip = scope + "Unsupported export names are counted once across the selected processes.\n" +
             $"{unsupported:N0} system exports without typed signatures. " +
@@ -1030,14 +1030,14 @@ public partial class MainWindow : Window
         while (!call.Loaded && selected == call) await Task.Delay(LoadWaitDelayMs);
         if (selected != call) return;
         DetailTitle.Text = call.Name;
-        DetailSubtitle.Text = $"{call.Category} · {call.Module} · PID {call.Pid} · TID {call.Tid}";
+        DetailSubtitle.Text = $"{call.CategoryLabel} · {call.Module} · PID {call.Pid} · TID {call.Tid}";
         DetailContext.Text = $"Call {call.Id}";
         DetailSignature.Text = "";
-        DetailSummary.Text = "Loading call details…";
-        DetailText.Text = "Loading captured parameters…";
-        Parameters.Clear("Loading parameters…");
+        DetailSummary.Text = "Loading Call Details…";
+        DetailText.Text = "Loading Captured Parameters…";
+        Parameters.Clear("Loading Parameters…");
         StackGrid.ItemsSource = null;
-        StackStatus.Text = "Loading stack…";
+        StackStatus.Text = "Loading Stack…";
         UpdateActions();
         try
         {
@@ -1046,8 +1046,8 @@ public partial class MainWindow : Window
         catch (Exception error)
         {
             if (selected != call) return;
-            Parameters.Clear("Parameters unavailable");
-            StackStatus.Text = "Stack unavailable";
+            Parameters.Clear("Parameters Unavailable");
+            StackStatus.Text = "Stack Unavailable";
             ShowError(error.Message);
         }
     }
@@ -1055,8 +1055,8 @@ public partial class MainWindow : Window
     private void ClearDetails()
     {
         // Remove the previous inspector contents whenever its trace selection changes.
-        DetailTitle.Text = "Call inspector";
-        DetailSubtitle.Text = "No call selected";
+        DetailTitle.Text = "Call Inspector";
+        DetailSubtitle.Text = "No Call Selected";
         DetailContext.Text = DetailSignature.Text = "";
         DetailContext.ToolTip = null;
         DetailSummary.Text = "Select a trace row to inspect its parameters.";
@@ -1093,16 +1093,16 @@ public partial class MainWindow : Window
         DetailContext.ToolTip = result.Text("callerPath") is { Length: > 0 } image ? image : null;
         if (result.Text("callerSource") is { Length: > 0 } source)
             DetailContext.ToolTip += $"\n{source}:{result.Number("callerLine")}";
-        DetailSummary.Text = call.EntryOnly ? "Entry only · return observation unavailable" :
-            $"{call.State} · elapsed {call.Duration} µs · adjusted {call.AdjustedDuration} µs · " +
-            $"result {call.ResultDisplay}";
+        DetailSummary.Text = call.EntryOnly ? "Entry Only · Return Observation Unavailable" :
+            $"{call.StateLabel} · Elapsed {call.Duration} µs · Adjusted {call.AdjustedDuration} µs · " +
+            $"Result {call.ResultDisplay}";
         if (result.TryGetProperty("completion", out var completion))
             DetailSummary.Text += $"\nCompletion {completion.Text("status")} · " +
                 (completion.Number("domain") == 4 ? "" : $"{completion.Number("transferred")} bytes · ") +
-                $"observed after {completion.Decimal("elapsedUs"):N1} µs";
+                $"Observed After {completion.Decimal("elapsedUs"):N1} µs";
         if (call.IsRaw) DetailSummary.Text += signature is null ?
-            " · raw arguments; signature unavailable" : " · raw arguments; layout unverified";
-        if ((call.Flags & (long)EventFlags.StackUnavailable) != 0) DetailSummary.Text += " · caller-only stack";
+            " · Raw Arguments; Signature Unavailable" : " · Raw Arguments; Layout Unverified";
+        if ((call.Flags & (long)EventFlags.StackUnavailable) != 0) DetailSummary.Text += " · Caller-Only Stack";
 
         call.Refresh();
         UpdateActions();
@@ -1178,7 +1178,7 @@ public partial class MainWindow : Window
             settings.ExcludedApis = excluded;
             settings.CategoryMask = mask;
             settings.Save();
-            StatusText.Text = $"Excluded {api ?? category!.Name} from capture" + (live ? "" : " · next capture");
+            StatusText.Text = $"Excluded {api ?? category!.Label} from capture" + (live ? "" : " · next capture");
         });
     }
 
@@ -1388,12 +1388,12 @@ public partial class MainWindow : Window
         if (client is null || busy) return;
         var dialog = new OpenFileDialog
         {
-            Title = "Inspect DLL exports", Filter = "DLL files (*.dll)|*.dll|All files|*.*"
+            Title = "Inspect DLL Exports", Filter = "DLL Files (*.dll)|*.dll|All Files|*.*"
         };
         if (dialog.ShowDialog(this) != true) return;
         await Run(async () =>
         {
-            StatusText.Text = "Reading DLL export table…";
+            StatusText.Text = "Reading DLL Export Table…";
             var result = await client.Send("exports", new { path = dialog.FileName });
             new ExportWindow(dialog.FileName, result) { Owner = this }.ShowDialog();
         });
@@ -1420,7 +1420,7 @@ public partial class MainWindow : Window
         timelineTimer.Stop();
         SaveLayout();
         IsEnabled = false;
-        StatusText.Text = "Releasing capture targets…";
+        StatusText.Text = "Releasing Capture Targets…";
         if (client is not null)
         {
             try

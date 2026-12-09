@@ -5,26 +5,26 @@
             /></Grid.RowDefinitions>
         <DockPanel Margin="6,4">
             <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                <CheckBox x:Name="RawCheck" Content="Raw slots" Click="RawSlotsChanged" Visibility="Collapsed"
+                <CheckBox x:Name="RawCheck" Content="Raw Slots" Click="RawSlotsChanged" Visibility="Collapsed"
                           Margin="0,0,7,0"
                           ToolTip="Show recorded ABI slots beyond the arguments described by the format" />
                 <CheckBox x:Name="TypesCheck" Content="Types" IsChecked="True" Click="TypesChanged"
                           Margin="0,0,7,0"
-                          ToolTip="Show parameter types in the grid" />
+                          ToolTip="Show Parameter Types in the Grid" />
                 <CheckBox x:Name="HexCheck" Content="Hex" IsChecked="True" Click="FormatChanged" Margin="0,0,7,0"
-                          ToolTip="Display numeric values in hexadecimal" />
-                <Button Content="+" Click="ExpandAll" Padding="5,0" MinHeight="20" ToolTip="Expand all properties"
-                        AutomationProperties.Name="Expand all properties" />
+                          ToolTip="Display Numeric Values in Hexadecimal" />
+                <Button Content="+" Click="ExpandAll" Padding="5,0" MinHeight="20" ToolTip="Expand All Properties"
+                        AutomationProperties.Name="Expand All Properties" />
                 <Button Content="−" Click="CollapseAll" Padding="5,0" MinHeight="20" Margin="3,0,0,0"
-                        ToolTip="Collapse all properties" AutomationProperties.Name="Collapse all properties" />
+                        ToolTip="Collapse All Properties" AutomationProperties.Name="Collapse All Properties" />
             </StackPanel>
-            <TextBlock x:Name="ModeText" Text="Read only" FontSize="11" Foreground="{StaticResource MutedBrush}"
+            <TextBlock x:Name="ModeText" Text="Read Only" FontSize="11" Foreground="{StaticResource MutedBrush}"
                        VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
         </DockPanel>
         <Grid Grid.Row="1">
             <DataGrid x:Name="PropertiesGrid" CanUserSortColumns="False" CanUserReorderColumns="False"
                       SelectionChanged="PropertySelected" PreviewKeyDown="PropertyKeyDown"
-                      MouseDoubleClick="PropertyDoubleClick" AutomationProperties.Name="Parameter property grid">
+                      MouseDoubleClick="PropertyDoubleClick" AutomationProperties.Name="Parameter Property Grid">
                 <DataGrid.Columns>
                     <DataGridTemplateColumn Header="Property" Width="125" MinWidth="95"
                                             ClipboardContentBinding="{Binding Name}">
@@ -35,7 +35,7 @@
                                         Click="ToggleExpansion"
                                             Width="14" MinHeight="17" Padding="0"
                                             Focusable="False" IsEnabled="{Binding CanExpand}"
-                                            AutomationProperties.Name="Expand property">
+                                            AutomationProperties.Name="Expand Property">
                                         <Button.Style>
                                             <Style TargetType="Button" BasedOn="{StaticResource FlatButton}">
                                                 <Style.Triggers>
@@ -81,7 +81,7 @@
                     </Style>
                 </DataGrid.Resources>
             </DataGrid>
-            <TextBlock x:Name="EmptyText" Text="No parameters loaded" Foreground="{StaticResource MutedBrush}"
+            <TextBlock x:Name="EmptyText" Text="No Parameters Loaded" Foreground="{StaticResource MutedBrush}"
                        HorizontalAlignment="Center" VerticalAlignment="Center" Margin="12" TextWrapping="Wrap" />
         </Grid>
         <Border Grid.Row="2" x:Name="EditorPanel" BorderBrush="{StaticResource BorderBrush}" BorderThickness="0,1,0,0"
@@ -99,9 +99,9 @@
                     </Grid.ColumnDefinitions>
                     <ComboBox x:Name="InterpretCombo" SelectionChanged="InterpretChanged" Margin="0,0,5,0"
                               ToolTip="Presumed data type; overrides affect interpretation of this value"
-                              AutomationProperties.Name="Parameter data type" />
+                              AutomationProperties.Name="Parameter Data Type" />
                     <ComboBox Grid.Column="1" x:Name="NumberFormat" SelectionChanged="NumberFormatChanged"
-                              AutomationProperties.Name="Numeric format" />
+                              AutomationProperties.Name="Numeric Format" />
                     <StackPanel Grid.Column="2" Orientation="Horizontal">
                         <Button x:Name="FlagsButton" Content="Bits…" Click="EditFlags" Margin="5,0,0,0"
                             Visibility="Collapsed" />
@@ -117,15 +117,15 @@
                     </Grid.RowDefinitions>
                     <TextBox x:Name="NumberInput" TextChanged="NumberEdited" SizeChanged="ValueResized"
                              FontFamily="Consolas" VerticalScrollBarVisibility="Auto"
-                             AutomationProperties.Name="Parameter value" />
+                             AutomationProperties.Name="Parameter Value" />
                     <ComboBox x:Name="ChoiceInput" Grid.Column="1" DisplayMemberPath="Label"
                         SelectionChanged="ChoiceEdited"
                               Margin="5,0,0,0"
-                              Visibility="Collapsed" AutomationProperties.Name="Parameter choices" />
+                              Visibility="Collapsed" AutomationProperties.Name="Parameter Choices" />
                     <Button x:Name="ExpandValueButton" Grid.Row="1" Grid.ColumnSpan="2" Content="More"
                             HorizontalAlignment="Right" MinHeight="20" Padding="6,0" Margin="0,3,0,0"
-                            Click="ExpandValue" Visibility="Collapsed" ToolTip="Expand or collapse the selected value"
-                            AutomationProperties.Name="Expand or collapse the selected value" />
+                            Click="ExpandValue" Visibility="Collapsed" ToolTip="Expand or Collapse the Selected Value"
+                            AutomationProperties.Name="Expand or Collapse the Selected Value" />
                 </Grid>
                 <TextBlock Grid.Row="3" x:Name="EditorNote" Foreground="{StaticResource MutedBrush}"
                            FontSize="11" Margin="0,5,0,0" TextWrapping="Wrap" />

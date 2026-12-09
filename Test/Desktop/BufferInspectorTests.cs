@@ -104,7 +104,7 @@ public static partial class Program
             {
                 var rawWindow = snapshots.FirstOrDefault(value => value.Kind == 0 && (value.Flags & 64) == 0);
                 if (rawWindow is not null)
-                    Require(row.Children.Any(value => value.TypeName == "Raw argument window" &&
+                    Require(row.Children.Any(value => value.TypeName == "Raw Argument Window" &&
                         value.InputMemory?.Bytes.SequenceEqual(rawWindow.Bytes) == true &&
                         value.Children.Count == 0),
                         "The va_list byte window was interpreted as a character array.");
@@ -136,7 +136,7 @@ public static partial class Program
             }
             else if (family == "ldap")
             {
-                var table = row.Children.Single(value => value.Name == "Modification pointers");
+                var table = row.Children.Single(value => value.Name == "Modification Pointers");
                 Require(row.Children.Count == 1,
                     "A duplicate unpopulated LDAP structure was added beside the modification array.");
                 var descriptors = snapshots.Where(value => value.LdapPart == 1).ToArray();
@@ -166,7 +166,7 @@ public static partial class Program
             }
             else if (family is "ldap-control" or "ldap-berval" or "ldap-ber-values")
             {
-                Require(!row.Children.Any(value => value.Name == "Modification pointers"),
+                Require(!row.Children.Any(value => value.Name == "Modification Pointers"),
                     "LDAP controls or cookies were expanded as modification arrays.");
                 var samples = snapshots.Concat(returned).Where(value => (value.Flags & 128) != 0).ToArray();
                 if (family == "ldap-ber-values")
@@ -213,7 +213,7 @@ public static partial class Program
                     JsonValueKind.True)
                 {
                     var capture = snapshots.Single(value => value.EtwFormat == 5);
-                    var table = row.Children.Single(value => value.Name == "Argument pairs");
+                    var table = row.Children.Single(value => value.Name == "Argument Pairs");
                     Require(table.InputMemory?.Bytes.SequenceEqual(capture.Bytes) == true &&
                         table.Children.Count(value => value.Name.StartsWith('[')) <= 128,
                         "A TraceMessage argument table lost its bytes or exceeded the display limit.");
@@ -660,11 +660,11 @@ public static partial class Program
                 var region = row.Children.Single(value => value.TypeName == "SCHEDULE");
                 if (capture.Bytes.Length < 20)
                 {
-                    Require(region.Children.All(value => value.Name != "Schedule data [0]"),
+                    Require(region.Children.All(value => value.Name != "Schedule Data [0]"),
                         "A partial replication schedule header fabricated offset-backed data.");
                     continue;
                 }
-                var data = region.Children.Single(value => value.Name == "Schedule data [0]");
+                var data = region.Children.Single(value => value.Name == "Schedule Data [0]");
                 var offset = (int)MemorySnapshot.Scalar(capture.Bytes, 16, 4);
                 Require((offset < capture.Bytes.Length ?
                     data.InputMemory?.Bytes.SequenceEqual(capture.Bytes[offset..]) == true &&
@@ -883,7 +883,7 @@ public static partial class Program
                     var grid = new ParameterGrid();
                     grid.ShowCall(call);
                     Elements(grid).OfType<Button>().Single(button =>
-                        button.ToolTip as string == "Expand all properties")
+                        button.ToolTip as string == "Expand All Properties")
                         .RaiseEvent(new RoutedEventArgs(
                             System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
                     var properties = (DataGrid)grid.FindName("PropertiesGrid");

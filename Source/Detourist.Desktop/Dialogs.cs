@@ -140,7 +140,7 @@ public sealed class LaunchWindow : ToolWindow
 
     public LaunchWindow(string application = "", string commandLine = "", string directory = "",
         string exitCodes = "") :
-        base("Launch a process",
+        base("Launch a Process",
         "Capture from startup and follow child processes with your current settings.", 660, 330)
     {
         // Keep launch options reachable when the dialog shrinks or validation needs extra space.
@@ -155,23 +155,23 @@ public sealed class LaunchWindow : ToolWindow
         DockPanel.SetDock(browse, Dock.Right);
         row.Children.Add(browse);
         executable = new TextBox { Text = application };
-        System.Windows.Automation.AutomationProperties.SetName(executable, "Application path");
+        System.Windows.Automation.AutomationProperties.SetName(executable, "Application Path");
         row.Children.Add(executable);
         form.Children.Add(row);
         Label(form, "Arguments", "Optional command-line arguments passed to the application.");
         arguments = Input(form, commandLine, "Arguments");
-        Label(form, "Working directory", "Leave empty to use the application's folder.");
-        workingDirectory = Input(form, directory, "Working directory");
-        Label(form, "Expected exit codes",
+        Label(form, "Working Directory", "Leave empty to use the application's folder.");
+        workingDirectory = Input(form, directory, "Working Directory");
+        Label(form, "Expected Exit Codes",
             "Zero is always accepted. Add decimal or hexadecimal codes, separated by commas.");
-        expectedExitCodes = Input(form, exitCodes, "Expected exit codes");
+        expectedExitCodes = Input(form, exitCodes, "Expected Exit Codes");
         expectedExitCodes.Width = 300;
         expectedExitCodes.HorizontalAlignment = HorizontalAlignment.Left;
         browse.Click += (_, _) =>
         {
             var picker = new OpenFileDialog
             {
-                Title = "Choose application", Filter = "Applications (*.exe)|*.exe|All files|*.*"
+                Title = "Choose Application", Filter = "Applications (*.exe)|*.exe|All Files|*.*"
             };
             if (picker.ShowDialog(this) == true) executable.Text = picker.FileName;
         };
@@ -225,18 +225,18 @@ public sealed class ProcessWindow : ToolWindow
     private ProcessItem[] processes = [];
     public ProcessItem? Selected => grid.SelectedItem as ProcessItem;
 
-    public ProcessWindow(CollectorClient client) : base("Attach to a process",
+    public ProcessWindow(CollectorClient client) : base("Attach to a Process",
         "Choose a running x86 or x64 process. All its threads are monitored.", 780, 660)
     {
         this.client = client;
         SetRows(Body, GridLength.Auto, Fill, GridLength.Auto);
         search.Margin = new(0, 0, 0, 14);
-        search.ToolTip = "Filter by process name or PID";
-        System.Windows.Automation.AutomationProperties.SetName(search, "Search processes");
+        search.ToolTip = "Filter by Process Name or PID";
+        System.Windows.Automation.AutomationProperties.SetName(search, "Search Processes");
         Body.Children.Add(search);
-        grid.Columns.Add(Column("PROCESS", nameof(ProcessItem.Name), FillColumn));
+        grid.Columns.Add(Column("Process", nameof(ProcessItem.Name), FillColumn));
         grid.Columns.Add(Column("PID", nameof(ProcessItem.Pid), 100));
-        grid.Columns.Add(Column("ARCHITECTURE", nameof(ProcessItem.Architecture), 140));
+        grid.Columns.Add(Column("Architecture", nameof(ProcessItem.Architecture), 140));
         AddRow(Body, 1, grid);
         hint.Foreground = (Brush)FindResource("MutedBrush");
         AddRow(Body, 2, hint);
@@ -262,7 +262,7 @@ public sealed class ProcessWindow : ToolWindow
 
     private async Task Refresh()
     {
-        hint.Text = "Loading processes…";
+        hint.Text = "Loading Processes…";
         try
         {
             var result = await client.Send("processes");
@@ -281,7 +281,7 @@ public sealed class ProcessWindow : ToolWindow
         var visible = processes.Where(item => item.Name.Contains(search.Text, StringComparison.OrdinalIgnoreCase) ||
             item.Pid.ToString().Contains(search.Text, StringComparison.Ordinal)).ToArray();
         grid.ItemsSource = visible;
-        hint.Text = $"{visible.Length:N0} processes · attach requires access to the target";
+        hint.Text = $"{visible.Length:N0} Processes · attach requires access to the target";
     }
 }
 
@@ -299,7 +299,7 @@ public sealed class CaptureGroup
 public sealed class SettingsWindow : ToolWindow
 {
     public SettingsWindow(CaptureSettings settings, ApiInfo[] catalog, CategoryInfo[] categories, bool live,
-        int section = 0) : base("Capture settings", live ?
+        int section = 0) : base("Capture Settings", live ?
             "Capture filters take effect immediately. Other settings apply to the next capture." :
             "Choose what to record. Display filters remain independent of capture.", 820, 560)
     {
@@ -313,7 +313,7 @@ public sealed class SettingsWindow : ToolWindow
         });
         var filters = new Grid { Margin = new(10) };
         SetRows(filters, GridLength.Auto, GridLength.Auto, Fill, GridLength.Auto);
-        tabs.Items.Add(new TabItem { Header = "Capture _filters", Content = filters });
+        tabs.Items.Add(new TabItem { Header = "Capture _Filters", Content = filters });
         var breakpointForm = new StackPanel { Margin = new(10) };
         tabs.Items.Add(new TabItem
         {
@@ -330,15 +330,15 @@ public sealed class SettingsWindow : ToolWindow
         symbolPanel.Children.Add(symbolLabel);
         var symbolPaths = new System.Collections.ObjectModel.ObservableCollection<string>(settings.SymbolDirectories);
         var symbolList = new ListBox { ItemsSource = symbolPaths };
-        System.Windows.Automation.AutomationProperties.SetName(symbolList, "Symbol folders");
+        System.Windows.Automation.AutomationProperties.SetName(symbolList, "Symbol Folders");
         AddRow(symbolPanel, 1, symbolList);
         var symbolActions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new(0, 10, 0, 0) };
-        var addSymbol = new Button { Content = "A_dd folder…" };
+        var addSymbol = new Button { Content = "A_dd Folder…" };
         var removeSymbol = new Button { Content = "_Remove", Margin = new(8, 0, 0, 0), IsEnabled = false };
         symbolList.SelectionChanged += (_, _) => removeSymbol.IsEnabled = symbolList.SelectedItem is not null;
         addSymbol.Click += (_, _) =>
         {
-            var picker = new OpenFolderDialog { Title = "Choose symbol folders", Multiselect = true };
+            var picker = new OpenFolderDialog { Title = "Choose Symbol Folders", Multiselect = true };
             if (picker.ShowDialog(this) != true) return;
             foreach (var path in picker.FolderNames)
             {
@@ -363,34 +363,34 @@ public sealed class SettingsWindow : ToolWindow
         top.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
         top.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
         var bufferPanel = new StackPanel { Margin = new(0, 0, 24, 0) };
-        Label(bufferPanel, "Global buffer limit", "Maximum bytes copied from each API buffer.");
-        var buffer = Input(bufferPanel, settings.BufferLimit.ToString(), "Global buffer limit in bytes");
+        Label(bufferPanel, "Global Buffer Limit", "Maximum bytes copied from each API buffer.");
+        var buffer = Input(bufferPanel, settings.BufferLimit.ToString(), "Global Buffer Limit in Bytes");
         buffer.Margin = new(0, 0, 0, 14);
         buffer.Width = 140;
         buffer.HorizontalAlignment = HorizontalAlignment.Left;
         top.Children.Add(bufferPanel);
         var engine = new ComboBox
         {
-            ItemsSource = new[] { "Broad coverage", "Typed hooks" },
+            ItemsSource = new[] { "Broad Coverage", "Typed Hooks" },
             SelectedIndex = settings.InstructionEngine ? 0 : 1, Margin = new(0, 0, 0, 14)
         };
-        Label(bufferPanel, "Capture engine");
+        Label(bufferPanel, "Capture Engine");
         bufferPanel.Children.Add(engine);
-        System.Windows.Automation.AutomationProperties.SetName(engine, "Capture engine");
-        Label(bufferPanel, "Stop At Trace Size (MiB)", "Includes the trace database and journal. Use 0 for unlimited.");
-        var traceSize = Input(bufferPanel, settings.TraceStopMiB.ToString(), "Stop At Trace Size (MiB)");
+        System.Windows.Automation.AutomationProperties.SetName(engine, "Capture Engine");
+        Label(bufferPanel, "Stop at Trace Size (MiB)", "Includes the trace database and journal. Use 0 for unlimited.");
+        var traceSize = Input(bufferPanel, settings.TraceStopMiB.ToString(), "Stop at Trace Size (MiB)");
         traceSize.Width = 140;
         traceSize.HorizontalAlignment = HorizontalAlignment.Left;
         var switches = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
         var children = new CheckBox
         {
-            Content = "Follow child processes", IsChecked = settings.FollowChildren, Margin = new(0, 0, 0, 14)
+            Content = "Follow Child Processes", IsChecked = settings.FollowChildren, Margin = new(0, 0, 0, 14)
         };
-        var stacks = new CheckBox { Content = "Capture available stacks", IsChecked = settings.Stacks };
+        var stacks = new CheckBox { Content = "Capture Available Stacks", IsChecked = settings.Stacks };
         var fromApp = new CheckBox
         {
-            Content = "Show app calls initially", IsChecked = settings.FromAppOnCapture, Margin = new(0, 8, 0, 0),
-            ToolTip = "Start new captures with the From app display filter. Other calls are still recorded."
+            Content = "Show App Calls Initially", IsChecked = settings.FromAppOnCapture, Margin = new(0, 8, 0, 0),
+            ToolTip = "Start new captures with the From App display filter. Other calls are still recorded."
         };
         var rawProbes = new CheckBox
         {
@@ -403,7 +403,7 @@ public sealed class SettingsWindow : ToolWindow
         switches.Children.Add(rawProbes);
         switches.Children.Add(new TextBlock
         {
-            Text = "Broad coverage: all DLL exports, syscall instructions and discovered interface slots. " +
+            Text = "Broad Coverage: all DLL exports, syscall instructions and discovered interface slots. " +
                 "It uses more CPU and memory. Unknown signatures use raw snapshots.\n" +
                 "Stacks are available with either engine. Loader calls and dynamic code can have partial " +
                 "or unavailable stacks; these are marked in the call stack inspector.",
@@ -415,18 +415,18 @@ public sealed class SettingsWindow : ToolWindow
         general.Children.Add(top);
 
         // Captures are named after their target and start time inside this folder.
-        Label(general, "Trace folder", "New captures are saved here, named after the application and start time.");
+        Label(general, "Trace Folder", "New captures are saved here, named after the application and start time.");
         var folderRow = new DockPanel { Margin = new(0, 0, 0, 14) };
         var chooseFolder = new Button { Content = "B_rowse…", Margin = new(8, 0, 0, 0) };
         DockPanel.SetDock(chooseFolder, Dock.Right);
         folderRow.Children.Add(chooseFolder);
         var folder = new TextBox { Text = settings.TraceDirectory };
-        System.Windows.Automation.AutomationProperties.SetName(folder, "Trace folder");
+        System.Windows.Automation.AutomationProperties.SetName(folder, "Trace Folder");
         folderRow.Children.Add(folder);
         general.Children.Add(folderRow);
         chooseFolder.Click += (_, _) =>
         {
-            var picker = new OpenFolderDialog { Title = "Choose trace folder", InitialDirectory = folder.Text };
+            var picker = new OpenFolderDialog { Title = "Choose Trace Folder", InitialDirectory = folder.Text };
             if (picker.ShowDialog(this) == true) folder.Text = picker.FolderName;
         };
         var label = new StackPanel();
@@ -438,10 +438,10 @@ public sealed class SettingsWindow : ToolWindow
         });
         var view = new ComboBox
         {
-            ItemsSource = new[] { "Functional categories", "Tracing sources", "Excluded APIs" }, SelectedIndex = 0,
+            ItemsSource = new[] { "Functional Categories", "Tracing Sources", "Excluded APIs" }, SelectedIndex = 0,
             Width = 220, HorizontalAlignment = HorizontalAlignment.Left, Margin = new(0, 0, 0, 8)
         };
-        System.Windows.Automation.AutomationProperties.SetName(view, "Capture filter list");
+        System.Windows.Automation.AutomationProperties.SetName(view, "Capture Filter List");
         label.Children.Add(view);
         filters.Children.Add(label);
         var signatures = catalog.ToLookup(api => api.Mask);
@@ -449,7 +449,7 @@ public sealed class SettingsWindow : ToolWindow
         {
             Name = source.Value,
             Module = source.Key == (ulong)ApiSourceMask.Managed ? "CLR / CoreCLR" :
-                source.Key == (ulong)ApiSourceMask.DirectSyscalls ? "Any executable memory" :
+                source.Key == (ulong)ApiSourceMask.DirectSyscalls ? "Any Executable Memory" :
                 signatures[source.Key].Select(static item => item.Module).Distinct().Skip(1).Any() ? "Multiple" :
                 signatures[source.Key].First().Module,
             Mask = source.Key,
@@ -459,13 +459,13 @@ public sealed class SettingsWindow : ToolWindow
         }).OrderByDescending(group => group.Signatures).ThenBy(group => group.Name).ToArray();
         var categoryGroups = categories.OrderBy(category => category.Name).Select(category => new CaptureGroup
         {
-            Name = category.Name, Module = category.Description, Mask = category.Mask,
+            Name = category.Label, Module = category.Description, Mask = category.Mask,
             Signatures = catalog.Count(api => api.CategoryId == category.Id),
             Enabled = (settings.CategoryMask & category.Mask) != 0
         }).ToArray();
         static CaptureGroup Exclusion(string name) => new()
         {
-            Name = name, Module = "All processes and modules", Mask = 0, Enabled = true
+            Name = name, Module = "All Processes and Modules", Mask = 0, Enabled = true
         };
         var exclusions = settings.ExcludedApis.Order(StringComparer.Ordinal).Select(Exclusion).ToList();
         var grid = new DataGrid { IsReadOnly = false, ItemsSource = categoryGroups };
@@ -480,22 +480,22 @@ public sealed class SettingsWindow : ToolWindow
         toggle.SetBinding(IsEnabledProperty, new Binding(nameof(CaptureGroup.Applicable)));
         grid.Columns.Add(new DataGridTemplateColumn
         {
-            Header = "RECORD", CellTemplate = new DataTemplate { VisualTree = toggle }, Width = 85
+            Header = "Record", CellTemplate = new DataTemplate { VisualTree = toggle }, Width = 85
         });
         grid.Columns.Add(new DataGridTextColumn
         {
-            Header = "CATEGORY", Binding = new Binding(nameof(CaptureGroup.Name)),
+            Header = "Category", Binding = new Binding(nameof(CaptureGroup.Name)),
             Width = new(1, DataGridLengthUnitType.Star), IsReadOnly = true, ElementStyle = CellText
         });
         var purpose = new DataGridTextColumn
         {
-            Header = "PURPOSE", Binding = new Binding(nameof(CaptureGroup.Module)),
+            Header = "Purpose", Binding = new Binding(nameof(CaptureGroup.Module)),
             Width = new(1.5, DataGridLengthUnitType.Star), IsReadOnly = true, ElementStyle = CellText
         };
         grid.Columns.Add(purpose);
         grid.Columns.Add(new DataGridTextColumn
         {
-            Header = "SIGNATURES", Binding = new Binding(nameof(CaptureGroup.SignatureSummary)),
+            Header = "Signatures", Binding = new Binding(nameof(CaptureGroup.SignatureSummary)),
             Width = 105, IsReadOnly = true,
             ElementStyle = CellText
         });
@@ -516,7 +516,7 @@ public sealed class SettingsWindow : ToolWindow
         }
         var add = new Button { Content = "A_dd", Margin = new(8, 0, 0, 0), MinWidth = 70 };
         var excluded = new TextBox { ToolTip = "Exact API name to stop recording in every process and module" };
-        System.Windows.Automation.AutomationProperties.SetName(excluded, "API name to exclude");
+        System.Windows.Automation.AutomationProperties.SetName(excluded, "API Name to Exclude");
         AddExclusionRow(excluded, add);
         AddRow(filters, 1, exclusionControls);
         void Exclude(IEnumerable<string> names)
@@ -534,9 +534,9 @@ public sealed class SettingsWindow : ToolWindow
         // Presets populate editable exclusions, so individual helpers can still be recorded.
         if (settings.NoiseProfiles.Length > 0)
         {
-            var applyProfile = new Button { Content = "Add _profile", Margin = new(8, 0, 0, 0) };
+            var applyProfile = new Button { Content = "Add _Profile", Margin = new(8, 0, 0, 0) };
             var profile = new ComboBox { ItemsSource = settings.NoiseProfiles, SelectedIndex = 0 };
-            System.Windows.Automation.AutomationProperties.SetName(profile, "Noise filter profile");
+            System.Windows.Automation.AutomationProperties.SetName(profile, "Noise Filter Profile");
             profile.SelectionChanged += (_, _) =>
                 profile.ToolTip = (profile.SelectedItem as NoiseProfileInfo)?.Description;
             profile.ToolTip = settings.NoiseProfiles[0].Description;
@@ -571,14 +571,14 @@ public sealed class SettingsWindow : ToolWindow
             grid.Items.Refresh();
         };
         var groupActions = new StackPanel { Orientation = Orientation.Horizontal, Margin = new(0, 8, 0, 0) };
-        var all = new Button { Content = "Select all" };
+        var all = new Button { Content = "Select All" };
         var none = new Button
         {
-            Content = "Clear all", Margin = new(8, 0, 0, 0)
+            Content = "Clear All", Margin = new(8, 0, 0, 0)
         };
         var browseCatalog = new Button
         {
-            Content = "Browse signatures…", Margin = new(8, 0, 0, 0),
+            Content = "Browse Signatures…", Margin = new(8, 0, 0, 0),
             ToolTip = "Search the signature catalog and exclude the selected APIs"
         };
         IEnumerable<CaptureGroup> Listed() => view.SelectedIndex == 0 ? categoryGroups :
@@ -597,17 +597,17 @@ public sealed class SettingsWindow : ToolWindow
         {
             grid.ItemsSource = Listed();
             exclusionControls.Visibility = view.SelectedIndex == 2 ? Visibility.Visible : Visibility.Collapsed;
-            grid.Columns[0].Header = view.SelectedIndex == 2 ? "EXCLUDE" : "RECORD";
+            grid.Columns[0].Header = view.SelectedIndex == 2 ? "Exclude" : "Record";
             grid.Columns[3].Visibility = view.SelectedIndex == 2 ? Visibility.Collapsed : Visibility.Visible;
-            grid.Columns[1].Header = view.SelectedIndex == 0 ? "CATEGORY" :
-                view.SelectedIndex == 1 ? "API / SOURCE" : "API NAME";
-            purpose.Header = view.SelectedIndex == 0 ? "PURPOSE" : view.SelectedIndex == 1 ? "MODULE" : "SCOPE";
+            grid.Columns[1].Header = view.SelectedIndex == 0 ? "Category" :
+                view.SelectedIndex == 1 ? "API / Source" : "API Name";
+            purpose.Header = view.SelectedIndex == 0 ? "Purpose" : view.SelectedIndex == 1 ? "Module" : "Scope";
             purpose.Width = view.SelectedIndex == 0 ? new(1.5, DataGridLengthUnitType.Star) :
                 view.SelectedIndex == 1 ? new(125) : new(190);
         };
         browseCatalog.Click += (_, _) =>
         {
-            var browser = new CatalogWindow(catalog, categories, "E_xclude selected", true) { Owner = this };
+            var browser = new CatalogWindow(catalog, categories, "E_xclude Selected", true) { Owner = this };
             if (browser.ShowDialog() == true) Exclude(browser.Chosen.Select(api => api.Name));
         };
         groupActions.Children.Add(all);
@@ -621,7 +621,7 @@ public sealed class SettingsWindow : ToolWindow
             TextWrapping = TextWrapping.Wrap, Foreground = (Brush)FindResource("MutedBrush"),
             FontSize = 12, Margin = new(0, 0, 0, 12)
         });
-        Label(breakpointForm, "Initial breakpoints",
+        Label(breakpointForm, "Initial Breakpoints",
             "Pause every target thread at entry or return of the selected API.");
 
         // Breakpoint APIs are chosen from the searchable signature catalog.
@@ -638,12 +638,12 @@ public sealed class SettingsWindow : ToolWindow
             row.Children.Add(choose);
             var selection = new TextBox { IsReadOnly = true, Margin = new(0) };
             System.Windows.Automation.AutomationProperties.SetName(selection, name);
-            System.Windows.Automation.AutomationProperties.SetName(choose, "Choose " + name.ToLowerInvariant());
-            System.Windows.Automation.AutomationProperties.SetName(clear, "Clear " + name.ToLowerInvariant());
+            System.Windows.Automation.AutomationProperties.SetName(choose, "Choose " + name);
+            System.Windows.Automation.AutomationProperties.SetName(clear, "Clear " + name);
             row.Children.Add(selection);
             void Show()
             {
-                selection.Text = current() < 0 ? "No breakpoint" :
+                selection.Text = current() < 0 ? "No Breakpoint" :
                     catalog.FirstOrDefault(api => api.Id == current()) is { } api ? $"{api.Module}!{api.Name}" :
                     $"API 0x{current():X}";
                 clear.IsEnabled = current() >= 0;
@@ -663,8 +663,8 @@ public sealed class SettingsWindow : ToolWindow
             Show();
             breakpointForm.Children.Add(row);
         }
-        AddPicker("Entry", "Initial entry breakpoint", () => entryApi, value => entryApi = value);
-        AddPicker("Return", "Initial return breakpoint", () => exitApi, value => exitApi = value);
+        AddPicker("Entry", "Initial Entry Breakpoint", () => entryApi, value => entryApi = value);
+        AddPicker("Return", "Initial Return Breakpoint", () => exitApi, value => exitApi = value);
         AddAction("_Cancel", false, (_, _) => DialogResult = false).IsCancel = true;
         AddAction("OK", true, (_, _) =>
         {
@@ -713,7 +713,7 @@ public sealed class CatalogWindow : ToolWindow
     public ApiInfo[] Chosen { get; private set; } = [];
 
     public CatalogWindow(ApiInfo[] catalog, CategoryInfo[] categories, string? action = null, bool multiple = false) :
-        base("API signatures",
+        base("API Signatures",
         "Categories are inferred from API names, namespaces and modules. Unknown purposes remain unclassified.",
         1020, 700)
     {
@@ -721,15 +721,15 @@ public sealed class CatalogWindow : ToolWindow
         var filters = new Grid { Margin = new(0, 0, 0, 14) };
         filters.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
         filters.ColumnDefinitions.Add(new() { Width = new(230) });
-        var search = new TextBox { Margin = new(0, 0, 10, 0), ToolTip = "Search by API name or module" };
-        System.Windows.Automation.AutomationProperties.SetName(search, "Search API signatures");
+        var search = new TextBox { Margin = new(0, 0, 10, 0), ToolTip = "Search by API Name or Module" };
+        System.Windows.Automation.AutomationProperties.SetName(search, "Search API Signatures");
         var category = new ComboBox
         {
-            ItemsSource = categories.OrderBy(item => item.Name).Select(item => new FilterItem(item.Id, item.Name))
-                .Prepend(new(-1, "All categories")).ToArray(),
+            ItemsSource = categories.OrderBy(item => item.Name).Select(item => new FilterItem(item.Id, item.Label))
+                .Prepend(new(-1, "All Categories")).ToArray(),
             DisplayMemberPath = nameof(FilterItem.Label), SelectedIndex = 0
         };
-        System.Windows.Automation.AutomationProperties.SetName(category, "Signature category filter");
+        System.Windows.Automation.AutomationProperties.SetName(category, "Signature Category Filter");
         filters.Children.Add(search);
         Grid.SetColumn(category, 1);
         filters.Children.Add(category);
@@ -739,9 +739,9 @@ public sealed class CatalogWindow : ToolWindow
             SelectionMode = multiple ? DataGridSelectionMode.Extended : DataGridSelectionMode.Single
         };
         grid.Columns.Add(Column("API", nameof(ApiInfo.Name), 250));
-        grid.Columns.Add(Column("MODULE", nameof(ApiInfo.Module), 130));
-        grid.Columns.Add(Column("CATEGORY", nameof(ApiInfo.Category), 190));
-        grid.Columns.Add(Column("PARAMETERS", nameof(ApiInfo.Parameters), FillColumn));
+        grid.Columns.Add(Column("Module", nameof(ApiInfo.Module), 130));
+        grid.Columns.Add(Column("Category", nameof(ApiInfo.Category), 190));
+        grid.Columns.Add(Column("Parameters", nameof(ApiInfo.Parameters), FillColumn));
         var count = new TextBlock { Margin = new(0, 10, 0, 0), Foreground = (Brush)FindResource("MutedBrush") };
         void Filter()
         {
@@ -750,7 +750,7 @@ public sealed class CatalogWindow : ToolWindow
                 (api.Name.Contains(search.Text, StringComparison.OrdinalIgnoreCase) ||
                 api.Module.Contains(search.Text, StringComparison.OrdinalIgnoreCase))).ToArray();
             grid.ItemsSource = visible;
-            count.Text = $"{visible.Length:N0} of {catalog.Length:N0} signatures" +
+            count.Text = $"{visible.Length:N0} of {catalog.Length:N0} Signatures" +
                 (multiple ? " · Ctrl or Shift selects several" : "");
         }
         search.TextChanged += (_, _) => Filter();
@@ -782,8 +782,8 @@ public sealed record CompareLine(string Left, string Right, bool Differs);
 
 public sealed class CompareWindow : ToolWindow
 {
-    public CompareWindow(JsonElement left, JsonElement right) : base("Compare calls",
-        $"{left.Text("name")} · call {left.Number("id")}   ↔   {right.Text("name")} · call {right.Number("id")}",
+    public CompareWindow(JsonElement left, JsonElement right) : base("Compare Calls",
+        $"{left.Text("name")} · Call {left.Number("id")}   ↔   {right.Text("name")} · Call {right.Number("id")}",
         1080, 660)
     {
         // The longest common run of lines stays aligned; every other line pairs with its counterpart or a blank.
@@ -816,7 +816,7 @@ public sealed class CompareWindow : ToolWindow
             FontFamily = new FontFamily("Consolas"), FontSize = 12, HeadersVisibility = DataGridHeadersVisibility.None,
             GridLinesVisibility = DataGridGridLinesVisibility.None
         };
-        System.Windows.Automation.AutomationProperties.SetName(grid, "Call comparison");
+        System.Windows.Automation.AutomationProperties.SetName(grid, "Call Comparison");
         var rowStyle = new Style(typeof(DataGridRow), (Style)FindResource(typeof(DataGridRow)));
         var differs = new DataTrigger { Binding = new Binding(nameof(CompareLine.Differs)), Value = true };
         differs.Setters.Add(new Setter(BackgroundProperty, new SolidColorBrush(Color.FromRgb(0x4A, 0x3A, 0x1A))));
@@ -837,7 +837,7 @@ public sealed class CompareWindow : ToolWindow
 public sealed class CoverageWindow : ToolWindow
 {
     public CoverageWindow(TargetCoverage[] targets, long selectedTarget, string scope, TraceDiagnostic[] diagnostics) :
-        base("API coverage",
+        base("API Coverage",
         "Installed capture hooks and runtime discovery for each process. Select a process for details.",
         1180, 730)
     {
@@ -846,15 +846,15 @@ public sealed class CoverageWindow : ToolWindow
         {
             ItemsSource = targets, Visibility = targets.Length > 0 ? Visibility.Visible : Visibility.Collapsed
         };
-        grid.Columns.Add(Column("PROCESS", nameof(TargetCoverage.Name), FillColumn));
+        grid.Columns.Add(Column("Process", nameof(TargetCoverage.Name), FillColumn));
         grid.Columns.Add(Column("PID", nameof(TargetCoverage.Pid), 75));
-        grid.Columns.Add(Column("ENGINE", nameof(TargetCoverage.Engine), 110));
-        grid.Columns.Add(Column("SYSTEM TYPED", nameof(TargetCoverage.NativeSummary), 115));
-        grid.Columns.Add(Column("WIN32 TYPED", nameof(TargetCoverage.Win32Summary), 115));
-        grid.Columns.Add(Column("DLL EXPORTS", nameof(TargetCoverage.InstalledExports), 105));
-        grid.Columns.Add(Column("COM METHODS", nameof(TargetCoverage.ComHooks), 100));
-        grid.Columns.Add(Column("CLR METHODS", nameof(TargetCoverage.ManagedApis), 125));
-        grid.Columns.Add(Column("CLR STATE", nameof(TargetCoverage.ManagedSummary), 110));
+        grid.Columns.Add(Column("Engine", nameof(TargetCoverage.Engine), 110));
+        grid.Columns.Add(Column("System Typed", nameof(TargetCoverage.NativeSummary), 115));
+        grid.Columns.Add(Column("Win32 Typed", nameof(TargetCoverage.Win32Summary), 115));
+        grid.Columns.Add(Column("DLL Exports", nameof(TargetCoverage.InstalledExports), 105));
+        grid.Columns.Add(Column("COM Methods", nameof(TargetCoverage.ComHooks), 100));
+        grid.Columns.Add(Column("CLR Methods", nameof(TargetCoverage.ManagedApis), 125));
+        grid.Columns.Add(Column("CLR State", nameof(TargetCoverage.ManagedSummary), 110));
         Body.Children.Add(grid);
         var explanation = new TextBlock
         {
@@ -881,16 +881,16 @@ public sealed class CoverageWindow : ToolWindow
         {
             if (grid.SelectedItem is not TargetCoverage target) return;
             details.Text = notices + $"{target.Name} · PID {target.Pid} · {target.State}\r\n\r\n" +
-                $"Engine: {target.Engine} · DLL exports: {target.InstalledExports:N0}\r\n" +
-                $"System catalog: {target.Catalog:N0} · System exports: {target.NativeExports:N0}\r\n" +
-                $"Win32 catalog: {target.Win32Catalog:N0} · CLR: {target.ManagedSummary}\r\n\r\n" +
+                $"Engine: {target.Engine} · DLL Exports: {target.InstalledExports:N0}\r\n" +
+                $"System Catalog: {target.Catalog:N0} · System Exports: {target.NativeExports:N0}\r\n" +
+                $"Win32 Catalog: {target.Win32Catalog:N0} · CLR: {target.ManagedSummary}\r\n\r\n" +
                 (target.ModuleRefreshError == 0 ? "" :
                     $"Module discovery encountered error {target.ModuleRefreshError}. " +
                     "Coverage may be incomplete.\r\n\r\n") +
                 (target.UnknownExports.Length == 0 ?
                     "No system signature gaps were reported. " +
                     "Unknown signatures can use raw capture in broad coverage." :
-                    "System exports without typed signatures\r\n" + string.Join("\r\n", target.UnknownExports));
+                    "System Exports Without Typed Signatures\r\n" + string.Join("\r\n", target.UnknownExports));
         };
         grid.SelectedItem = targets.FirstOrDefault(target => target.Target == selectedTarget) ?? targets.FirstOrDefault();
         AddAction("_Close", true, (_, _) => Close()).IsCancel = true;
@@ -909,7 +909,7 @@ public sealed class BreakpointWindow : ToolWindow
     private bool sending;
 
     public BreakpointWindow(CollectorClient client, JsonElement status, int bufferLimit) :
-        base(status.Flag("leaving") ? "API return breakpoint" : "API entry breakpoint",
+        base(status.Flag("leaving") ? "API Return Breakpoint" : "API Entry Breakpoint",
             $"{status.GetProperty("stoppedCall").Text("module")}!{status.GetProperty("stoppedCall").Text("name")} · " +
             $"PID {status.GetProperty("stoppedCall").Number("pid")} · " +
             $"TID {status.GetProperty("stoppedCall").Number("tid")} · all target threads suspended", 920, 720)
@@ -926,8 +926,8 @@ public sealed class BreakpointWindow : ToolWindow
         tabs.Items.Add(new TabItem { Header = "_Memory", Content = memory });
         Body.Children.Add(tabs);
         var dispatcher = (call.Number("flags") & (long)EventFlags.KernelDispatcher) != 0;
-        if (!leaving && !dispatcher) AddAction("_Skip call", false, async (_, _) => await Release(true, true));
-        AddAction("Continue _unchanged", false, async (_, _) => await Release(false, false));
+        if (!leaving && !dispatcher) AddAction("_Skip Call", false, async (_, _) => await Release(true, true));
+        AddAction("Continue _Unchanged", false, async (_, _) => await Release(false, false));
         AddAction("_Continue", true, async (_, _) => await Release(false, true));
         Closing += OnClosing;
         parameters.MemoryRequested += row =>
@@ -988,25 +988,25 @@ public sealed record ExportItem(string Name, long Ordinal, string Address, strin
 
 public sealed class ExportWindow : ToolWindow
 {
-    public ExportWindow(string path, JsonElement data) : base("DLL exports",
+    public ExportWindow(string path, JsonElement data) : base("DLL Exports",
         Path.GetFileName(path) + " · broad coverage records unknown signatures as bounded raw argument slots.",
         1050, 710)
     {
         SetRows(Body, GridLength.Auto, Fill);
         var exports = data.EnumerateArray().Select(item => new ExportItem(item.Text("name"), item.Number("ordinal"),
             item.Text("rva"), item.Text("forwarder"), item.Flag("executable") ? "Code" : "Data")).ToArray();
-        var search = new TextBox { Margin = new(0, 0, 0, 14), ToolTip = "Filter exports by name" };
-        System.Windows.Automation.AutomationProperties.SetName(search, "Filter exports");
+        var search = new TextBox { Margin = new(0, 0, 0, 14), ToolTip = "Filter Exports by Name" };
+        System.Windows.Automation.AutomationProperties.SetName(search, "Filter Exports");
         var grid = new DataGrid { ItemsSource = exports };
         grid.Columns.Add(new DataGridTextColumn
         {
-            Header = "EXPORT", Binding = new Binding(nameof(ExportItem.Name)),
+            Header = "Export", Binding = new Binding(nameof(ExportItem.Name)),
             Width = new(1, DataGridLengthUnitType.Star), MinWidth = 240, ElementStyle = CellText
         });
-        grid.Columns.Add(Column("ORDINAL", nameof(ExportItem.Ordinal), 90));
+        grid.Columns.Add(Column("Ordinal", nameof(ExportItem.Ordinal), 90));
         grid.Columns.Add(Column("RVA", nameof(ExportItem.Address), 110));
-        grid.Columns.Add(Column("KIND", nameof(ExportItem.Kind), 85));
-        grid.Columns.Add(Column("FORWARDER", nameof(ExportItem.Forwarder), 260));
+        grid.Columns.Add(Column("Kind", nameof(ExportItem.Kind), 85));
+        grid.Columns.Add(Column("Forwarder", nameof(ExportItem.Forwarder), 260));
         search.TextChanged += (_, _) => grid.ItemsSource = exports.Where(item =>
             item.Name.Contains(search.Text, StringComparison.OrdinalIgnoreCase)).ToArray();
         Body.Children.Add(search);

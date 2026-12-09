@@ -133,7 +133,7 @@ public static partial class ParameterValues
         var wide = structure?.Name?.EndsWith('W') == true;
         var textType = wide ? "wchar_t *" : "char *";
         var (beforeTable, afterTable) = FirstSnapshots(inputs, outputs, static value => value.LdapPart == 0);
-        var table = AddCapturedNode(parent, "Modification pointers", new((structure?.Name ?? "LDAPMod") + " *[]"),
+        var table = AddCapturedNode(parent, "Modification Pointers", new((structure?.Name ?? "LDAPMod") + " *[]"),
             beforeTable, afterTable);
 
         // Each modification retains its own descriptor, attribute name, values and binary lengths.
@@ -239,7 +239,7 @@ public static partial class ParameterValues
             var sample = outputs.FirstOrDefault(value => value.Kind == (int)ValueKind.Scalar);
             parent.Children.Add(new()
             {
-                Name = "Decoded value", SignatureType = ParameterType.Infer(argument.Token == 'l' ?
+                Name = "Decoded Value", SignatureType = ParameterType.Infer(argument.Token == 'l' ?
                     "ber_len_t" : "ber_int_t"), OutputMemory = sample,
                 Output = sample?.Bytes.Length == 4 ? MemorySnapshot.Scalar(sample.Bytes, 0, 4) : null,
                 OutputLabel = sample is null ? "<not captured>" : sample.Bytes.Length < 4 ?
@@ -254,7 +254,7 @@ public static partial class ParameterValues
             var pointer = outputs.FirstOrDefault(value => value.Kind == (int)ValueKind.Scalar);
             container = new()
             {
-                Name = "Returned pointer", SignatureType = ParameterType.Infer(argument.Parameter.Type[..^1].Trim()),
+                Name = "Returned Pointer", SignatureType = ParameterType.Infer(argument.Parameter.Type[..^1].Trim()),
                 Output = pointer?.Bytes.Length == ApiMetadata.PointerSize ?
                     MemorySnapshot.Scalar(pointer.Bytes, 0, ApiMetadata.PointerSize) : null,
                 OutputMemory = pointer, OutputLabel = pointer is null ? "<not captured>" :

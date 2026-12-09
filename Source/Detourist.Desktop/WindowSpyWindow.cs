@@ -26,27 +26,27 @@ public sealed class WindowSpyWindow : ToolWindow
     private readonly DataGrid properties = new();
     private readonly Button finder = new()
     {
-        Content = "⊕ _Find window",
+        Content = "⊕ _Find Window",
         ToolTip = "Drag onto a window; Esc cancels. Alt+F inspects the window under the pointer."
     };
     private readonly Button highlight = new() { Content = "_Highlight" };
-    private readonly Button refresh = new() { Content = "_Refresh", ToolTip = "Refresh all views (F5)" };
+    private readonly Button refresh = new() { Content = "_Refresh", ToolTip = "Refresh All Views (F5)" };
     private readonly ComboBox scope = new() { Width = 100 };
     private readonly CheckBox children = new() { Content = "_Children", IsChecked = true };
-    private readonly Button start = new() { Content = "Start _logging" };
+    private readonly Button start = new() { Content = "Start _Logging" };
     private readonly Button stop = new() { Content = "_Stop" };
     private readonly Button clear = new() { Content = "Cl_ear" };
     private readonly Button export = new() { Content = "E_xport…" };
     private readonly TextBox messageFilter = new() { Width = 250 };
     private readonly ComboBox kind = new()
     {
-        Width = 100, ItemsSource = new[] { "All types", "Sent", "Return", "Posted", "Peek" }
+        Width = 100, ItemsSource = new[] { "All Types", "Sent", "Return", "Posted", "Peek" }
     };
     private readonly ComboBox category = new()
     {
-        Width = 120, ItemsSource = new[] { "All messages", "Window", "Keyboard", "Mouse", "Control", "Application" }
+        Width = 120, ItemsSource = new[] { "All Messages", "Window", "Keyboard", "Mouse", "Control", "Application" }
     };
-    private readonly CheckBox follow = new() { Content = "Follow _tail", IsChecked = true };
+    private readonly CheckBox follow = new() { Content = "Follow _Tail", IsChecked = true };
     private readonly DataGrid messages = new()
     {
         SelectionMode = DataGridSelectionMode.Extended, CanUserSortColumns = false
@@ -79,7 +79,7 @@ public sealed class WindowSpyWindow : ToolWindow
     private long sequence;
     private long dropped;
     private long evicted;
-    private string logTarget = "No message log";
+    private string logTarget = "No Message Log";
     private string appliedSearch = "";
     private bool dragging;
     private Cursor? previousCursor;
@@ -108,9 +108,9 @@ public sealed class WindowSpyWindow : ToolWindow
         }
         Body.Children.Add(toolbar);
         search.ToolTip = "Search by caption, class, handle, process name, PID or TID";
-        AutomationProperties.SetName(view, "Object view");
-        AutomationProperties.SetName(search, "Search windows, processes and threads");
-        AutomationProperties.SetName(finder, "Drag to find a window");
+        AutomationProperties.SetName(view, "Object View");
+        AutomationProperties.SetName(search, "Search Windows, Processes and Threads");
+        AutomationProperties.SetName(finder, "Drag to Find a Window");
         var inspection = new Grid();
         inspection.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star), MinWidth = 220 });
         inspection.ColumnDefinitions.Add(new() { Width = new(7) });
@@ -130,19 +130,19 @@ public sealed class WindowSpyWindow : ToolWindow
 
         tree.ItemTemplate = (HierarchicalDataTemplate)FindResource("SpyNodeTemplate");
         tree.ItemContainerStyle = (Style)FindResource("SpyTreeItem");
-        AutomationProperties.SetName(tree, "System objects");
+        AutomationProperties.SetName(tree, "System Objects");
         var objects = new DockPanel();
         var headings = new DockPanel { Margin = new(25, 0, SystemParameters.VerticalScrollBarWidth + 9, 0) };
         var idHeading = new TextBlock
         {
-            Text = "HANDLE / ID", Width = 110, Margin = new(8, 0, 0, 0), FontSize = 11,
+            Text = "Handle / ID", Width = 110, Margin = new(8, 0, 0, 0), FontSize = 11,
             Foreground = (Brush)FindResource("MutedBrush")
         };
         DockPanel.SetDock(idHeading, Dock.Right);
         headings.Children.Add(idHeading);
         headings.Children.Add(new TextBlock
         {
-            Text = "OBJECT", FontSize = 11, Foreground = (Brush)FindResource("MutedBrush")
+            Text = "Object", FontSize = 11, Foreground = (Brush)FindResource("MutedBrush")
         });
         var objectHeader = new Border
         {
@@ -155,8 +155,8 @@ public sealed class WindowSpyWindow : ToolWindow
         var vertical = new GridSplitter { Width = 5, HorizontalAlignment = HorizontalAlignment.Center };
         Grid.SetColumn(vertical, 1);
         inspection.Children.Add(vertical);
-        properties.Columns.Add(Column("PROPERTY", nameof(SpyProperty.Name), 155));
-        var value = Column("VALUE", nameof(SpyProperty.Value), FillColumn);
+        properties.Columns.Add(Column("Property", nameof(SpyProperty.Name), 155));
+        var value = Column("Value", nameof(SpyProperty.Value), FillColumn);
         var wrapping = new Style(typeof(TextBlock), CellText);
         wrapping.Setters.Add(new Setter(TextBlock.TextWrappingProperty, TextWrapping.Wrap));
         value.ElementStyle = wrapping;
@@ -164,7 +164,7 @@ public sealed class WindowSpyWindow : ToolWindow
         properties.RowHeight = double.NaN;
         Grid.SetColumn(properties, 2);
         inspection.Children.Add(properties);
-        AutomationProperties.SetName(properties, "Selected object properties");
+        AutomationProperties.SetName(properties, "Selected Object Properties");
         var horizontal = new GridSplitter { Height = 5, HorizontalAlignment = HorizontalAlignment.Stretch };
         AddRow(Body, 2, horizontal);
 
@@ -187,28 +187,28 @@ public sealed class WindowSpyWindow : ToolWindow
         }
         logControls.Children.Add(filters);
         AddRow(Body, 3, logControls);
-        AutomationProperties.SetName(scope, "Message target scope");
+        AutomationProperties.SetName(scope, "Message Target Scope");
         scope.ToolTip = "Log this window, its thread, or its process. New GUI threads are discovered every second.";
-        AutomationProperties.SetName(messageFilter, "Filter messages");
-        AutomationProperties.SetName(kind, "Message type");
-        AutomationProperties.SetName(category, "Message category");
+        AutomationProperties.SetName(messageFilter, "Filter Messages");
+        AutomationProperties.SetName(kind, "Message Type");
+        AutomationProperties.SetName(category, "Message Category");
         messageFilter.ToolTip = "Filter message name, code, HWND, TID, parameters or decoded values";
-        messages.Columns.Add(Column("TIME (s)", nameof(WindowMessage.Time), 100));
-        messages.Columns.Add(Column("TYPE", nameof(WindowMessage.Kind), 65));
+        messages.Columns.Add(Column("Time (s)", nameof(WindowMessage.Time), 100));
+        messages.Columns.Add(Column("Type", nameof(WindowMessage.Kind), 65));
         messages.Columns.Add(Column("HWND", nameof(WindowMessage.Window), 100));
         messages.Columns.Add(Column("TID", nameof(WindowMessage.Tid), 65));
-        messages.Columns.Add(Column("MESSAGE", nameof(WindowMessage.Name), 200));
-        messages.Columns.Add(Column("CODE", nameof(WindowMessage.Code), 75));
+        messages.Columns.Add(Column("Message", nameof(WindowMessage.Name), 200));
+        messages.Columns.Add(Column("Code", nameof(WindowMessage.Code), 75));
         messages.Columns.Add(Column("WPARAM", nameof(WindowMessage.WParam), 130));
         messages.Columns.Add(Column("LPARAM", nameof(WindowMessage.LParam), 130));
-        messages.Columns.Add(Column("RESULT", nameof(WindowMessage.ReturnValue), 130));
-        messages.Columns.Add(Column("DECODED", nameof(WindowMessage.Decoded), 450));
+        messages.Columns.Add(Column("Result", nameof(WindowMessage.ReturnValue), 130));
+        messages.Columns.Add(Column("Decoded", nameof(WindowMessage.Decoded), 450));
         AddRow(Body, 4, messages);
         AddRow(Body, 5, detail);
         status.Foreground = (Brush)FindResource("MutedBrush");
         AddRow(Body, 6, status);
-        AutomationProperties.SetName(messages, "Window messages");
-        AutomationProperties.SetName(detail, "Selected message details");
+        AutomationProperties.SetName(messages, "Window Messages");
+        AutomationProperties.SetName(detail, "Selected Message Details");
         captureButton = AddAction("_Capture APIs", false, (_, _) =>
         {
             if (selected is { } node && capture is not null && canCapture?.Invoke() == true)
@@ -240,8 +240,8 @@ public sealed class WindowSpyWindow : ToolWindow
         var menu = new ContextMenu();
         foreach (var (label, all, expanded) in new[]
         {
-            ("Expand branch", false, true), ("Collapse branch", false, false),
-            ("Expand all", true, true), ("Collapse all", true, false)
+            ("Expand Branch", false, true), ("Collapse Branch", false, false),
+            ("Expand All", true, true), ("Collapse All", true, false)
         })
         {
             var item = new MenuItem { Header = label };
@@ -373,7 +373,7 @@ public sealed class WindowSpyWindow : ToolWindow
 
     private async Task Refresh()
     {
-        status.Text = "Loading system objects…";
+        status.Text = "Loading System Objects…";
         properties.ItemsSource = null;
         ++selectionGeneration;
 
@@ -407,8 +407,8 @@ public sealed class WindowSpyWindow : ToolWindow
         _ = ReadProperties();
         _ = RevealSelection();
         if (logger is null && records.Count == 0)
-            status.Text = $"{snapshot.Items("windows").Length:N0} windows · " +
-                $"{snapshot.Items("processes").Length:N0} processes · {snapshot.Items("threads").Length:N0} threads";
+            status.Text = $"{snapshot.Items("windows").Length:N0} Windows · " +
+                $"{snapshot.Items("processes").Length:N0} Processes · {snapshot.Items("threads").Length:N0} Threads";
     }
 
     public static List<SpyNode> BuildTree(JsonElement snapshot, int view, string search)
@@ -425,7 +425,7 @@ public sealed class WindowSpyWindow : ToolWindow
             var tid = kind == "Process" ? 0 : item.Number("tid");
             var window = kind == "Window" ? item.Text("window", "0x0") : "0x0";
             var title = kind == "Window" ? item.Text("title") : name;
-            if (string.IsNullOrWhiteSpace(title)) title = item.Text("class", "Untitled window");
+            if (string.IsNullOrWhiteSpace(title)) title = item.Text("class", "Untitled Window");
             return new()
             {
                 Kind = kind, Pid = pid, Tid = tid, Window = window, ProcessName = name, Architecture = architecture,
@@ -640,7 +640,7 @@ public sealed class WindowSpyWindow : ToolWindow
         logger = new CollectorClient(pointerSize);
         try
         {
-            status.Text = "Installing message hooks…";
+            status.Text = "Installing Message Hooks…";
             await logger.Send("spyStart", new
             {
                 pid = node.Pid, tid = target == "Thread" ? node.Tid : 0,
@@ -649,9 +649,9 @@ public sealed class WindowSpyWindow : ToolWindow
             if (closing) return;
             records.Clear();
             sequence = dropped = evicted = 0;
-            logTarget = $"{node.ProcessName} ({node.Pid}) · {target.ToLowerInvariant()} " +
-                (target == "Window" ? node.Window + (children.IsChecked == true ? " + children" : "") :
-                    target == "Thread" ? node.Tid.ToString(CultureInfo.InvariantCulture) : "all threads");
+            logTarget = $"{node.ProcessName} ({node.Pid}) · {target} " +
+                (target == "Window" ? node.Window + (children.IsChecked == true ? " + Children" : "") :
+                    target == "Thread" ? node.Tid.ToString(CultureInfo.InvariantCulture) : "All Threads");
             Error.Text = "";
             FilterMessages();
         }
@@ -748,8 +748,8 @@ public sealed class WindowSpyWindow : ToolWindow
         else scrolling?.ScrollToVerticalOffset(offset);
         ShowMessage();
         if (records.Count > 0 || logger is not null)
-            status.Text = $"{visible.Length:N0} shown · {records.Count:N0} retained · " +
-                $"{evicted:N0} older records removed · {dropped:N0} dropped by hooks";
+            status.Text = $"{visible.Length:N0} Shown · {records.Count:N0} Retained · " +
+                $"{evicted:N0} Older Records Removed · {dropped:N0} Dropped by Hooks";
         UpdateActions();
     }
 
@@ -757,7 +757,7 @@ public sealed class WindowSpyWindow : ToolWindow
     {
         detail.Text = messages.SelectedItem is not WindowMessage item ? "" :
             $"{item.Name} ({item.Code}) · {item.Kind} · {item.Time} s · {item.Window} · " +
-            $"{item.ClassName} · thread {item.Tid}\n" + item.Decoded +
+            $"{item.ClassName} · Thread {item.Tid}\n" + item.Decoded +
             (item.Type == 1 ? $" · result={item.Result}" : "");
     }
 
@@ -765,7 +765,7 @@ public sealed class WindowSpyWindow : ToolWindow
     {
         var dialog = new SaveFileDialog
         {
-            Title = "Export listed messages", Filter = "JSON (*.json)|*.json|CSV (*.csv)|*.csv",
+            Title = "Export Listed Messages", Filter = "JSON (*.json)|*.json|CSV (*.csv)|*.csv",
             FileName = "WindowMessages.json", DefaultExt = ".json"
         };
         if (dialog.ShowDialog(this) != true) return;

@@ -11,7 +11,7 @@ namespace Detourist.Desktop;
 
 public sealed class BufferWindow : ToolWindow
 {
-    public BufferWindow(ParameterProperty property) : base(property.Name, "Captured memory · read only", 870, 650)
+    public BufferWindow(ParameterProperty property) : base(property.Name, "Captured Memory · Read Only", 870, 650)
     {
         var tabs = new TabControl();
         Body.Children.Add(tabs);
@@ -27,7 +27,7 @@ public sealed class BufferWindow : ToolWindow
                 ItemsSource = new[] { "Hex / ASCII", "UTF-16", "UTF-8", "ASCII" }, Width = 125,
                 SelectedIndex = snapshot.Kind == (int)ValueKind.Utf16 ? 1 : 0
             };
-            AutomationProperties.SetName(format, name + " buffer format");
+            AutomationProperties.SetName(format, name + " Buffer Format");
             DockPanel.SetDock(format, Dock.Right);
             bar.Children.Add(format);
             bar.Children.Add(new TextBlock
@@ -44,7 +44,7 @@ public sealed class BufferWindow : ToolWindow
                 VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
                 BorderThickness = new(0), Background = Brushes.Transparent
             };
-            AutomationProperties.SetName(text, name + " captured bytes");
+            AutomationProperties.SetName(text, name + " Captured Bytes");
             Grid.SetRow(text, 1);
             layout.Children.Add(text);
             void Display() => text.Text = format.SelectedIndex switch
@@ -66,7 +66,7 @@ public sealed class BitsWindow : ToolWindow
     public ulong Value => bits.Select((bit, index) => bit.IsChecked == true ? 1UL << index : 0)
         .Aggregate(0UL, (value, bit) => value | bit);
 
-    public BitsWindow(ParameterProperty property) : base(property.Name + " · bits",
+    public BitsWindow(ParameterProperty property) : base(property.Name + " · Bits",
         $"{property.Type.Bits}-bit mask. Changes are staged until the call continues.", 850,
         property.Type.Bits == 64 ? 630 : 420)
     {
@@ -121,20 +121,20 @@ public sealed class MemoryEditor : Grid
         });
 
         // Address, extent and interpretation apply to both reading and writing target memory.
-        AutomationProperties.SetName(address, "Memory address");
-        AutomationProperties.SetName(length, "Memory read length");
+        AutomationProperties.SetName(address, "Memory Address");
+        AutomationProperties.SetName(length, "Memory Read Length");
         length.Text = limit.ToString(CultureInfo.InvariantCulture);
         var line = new Grid { Margin = new(0, 0, 0, 8) };
         line.ColumnDefinitions.Add(new() { Width = new(110) });
         line.ColumnDefinitions.Add(new() { Width = new(1, GridUnitType.Star) });
         line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         line.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
-        line.Children.Add(new TextBlock { Text = "Address (hex)", VerticalAlignment = VerticalAlignment.Center });
+        line.Children.Add(new TextBlock { Text = "Address (Hex)", VerticalAlignment = VerticalAlignment.Center });
         Grid.SetColumn(address, 1);
         line.Children.Add(address);
         var sizeLabel = new TextBlock
         {
-            Text = "Read bytes", VerticalAlignment = VerticalAlignment.Center, Margin = new(10, 0, 7, 0)
+            Text = "Read Bytes", VerticalAlignment = VerticalAlignment.Center, Margin = new(10, 0, 7, 0)
         };
         Grid.SetColumn(sizeLabel, 2);
         line.Children.Add(sizeLabel);
@@ -142,14 +142,14 @@ public sealed class MemoryEditor : Grid
         line.Children.Add(length);
         Grid.SetRow(line, 1);
         Children.Add(line);
-        format.ItemsSource = new[] { "Hex bytes", "UTF-16 + NUL", "UTF-8 + NUL", "UInt32", "Int32", "UInt64",
+        format.ItemsSource = new[] { "Hex Bytes", "UTF-16 + NUL", "UTF-8 + NUL", "UInt32", "Int32", "UInt64",
             "Int64", "Float32", "Float64" };
         format.SelectedIndex = 0;
         format.Width = 180;
         format.HorizontalAlignment = HorizontalAlignment.Left;
-        AutomationProperties.SetName(format, "Memory data type");
+        AutomationProperties.SetName(format, "Memory Data Type");
         var typeLine = new DockPanel { Margin = new(0, 0, 0, 8) };
-        typeLine.Children.Add(new TextBlock { Text = "Data type", Width = 110,
+        typeLine.Children.Add(new TextBlock { Text = "Data Type", Width = 110,
             VerticalAlignment = VerticalAlignment.Center });
         typeLine.Children.Add(format);
         Grid.SetRow(typeLine, 2);
@@ -158,7 +158,7 @@ public sealed class MemoryEditor : Grid
         data.FontFamily = new("Consolas");
         data.TextWrapping = TextWrapping.Wrap;
         data.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
-        AutomationProperties.SetName(data, "Memory value");
+        AutomationProperties.SetName(data, "Memory Value");
         Grid.SetRow(data, 3);
         Children.Add(data);
         data.TextChanged += (_, _) =>
@@ -187,8 +187,8 @@ public sealed class MemoryEditor : Grid
         }
         format.SelectionChanged += (_, _) => Display();
         var footer = new DockPanel { Margin = new(0, 8, 0, 0) };
-        var write = new Button { Content = "_Write memory", Margin = new(5, 0, 0, 0) };
-        var read = new Button { Content = "_Read memory", Margin = new(8, 0, 0, 0) };
+        var write = new Button { Content = "_Write Memory", Margin = new(5, 0, 0, 0) };
+        var read = new Button { Content = "_Read Memory", Margin = new(8, 0, 0, 0) };
         DockPanel.SetDock(write, Dock.Right);
         DockPanel.SetDock(read, Dock.Right);
         footer.Children.Add(write);

@@ -132,7 +132,7 @@ public static partial class ParameterValues
             var descriptor = after ?? before;
             if (descriptor is null) continue;
             var vector = AddCapturedNode(parent, indexes.Length == 1 ? "Vector" : $"Vector [{index}]",
-                new("Counted property vector", Kind: "Structure"),
+                new("Counted Property Vector", Kind: "Structure"),
                 before, after);
             AddField(vector, "cElems", new("UInt32", 32), 0, 4);
             AddField(vector, "pElems", new("Pointer", Kind: "Pointer"),

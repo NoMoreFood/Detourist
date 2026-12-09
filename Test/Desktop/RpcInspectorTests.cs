@@ -28,7 +28,7 @@ public static class RpcInspectorTests
                 continue;
             }
             var rpc = call.GetProperty("rpc");
-            var descriptor = rows.Single(row => row.Name == "RPC procedure");
+            var descriptor = rows.Single(row => row.Name == "RPC Procedure");
             Require(descriptor.OutputText.Contains(rpc.Text("state")), "RPC decoding state is missing.");
             if ((rpc.Number("flags") & 1) == 0) continue;
             var prefix = rpc.Number("prefix");
@@ -42,7 +42,7 @@ public static class RpcInspectorTests
             {
                 Require(descriptor.OutputText.Contains(rpc.Text("operation")),
                     "COM Begin/Finish direction is missing.");
-                Require(rows.Any(row => row.Name.Contains("RPC receiver")), "COM receiver identity is missing.");
+                Require(rows.Any(row => row.Name.Contains("RPC Receiver")), "COM receiver identity is missing.");
                 if (rpc.Text("operation") == "Finish")
                 {
                     var output = rows.Single(row => row.Parameter == prefix + 1);
@@ -65,7 +65,7 @@ public static class RpcInspectorTests
             {
                 asynchronous.Add(call);
                 var output = rows.Single(row => row.Parameter == prefix + 3);
-                Require(rows.Any(row => row.Name == "RPC completion"), "RPC completion status is missing.");
+                Require(rows.Any(row => row.Name == "RPC Completion"), "RPC completion status is missing.");
                 if ((call.Number("flags") & 1) != 0)
                     Require(output.OutputText == "<RPC call failed>" &&
                         !Descendants(output).Any(row => row.OutputMemory is not null),
@@ -102,7 +102,7 @@ public static class RpcInspectorTests
                 var outputIndex = rpc.Items("parameters").Single(value =>
                     value.Number("typeId") == 19 && (value.Number("attributes") & 24) == 24).Number("argument");
                 var value = rows.Single(row => row.Parameter == outputIndex);
-                Require(Descendants(value).Any(row => row.Name == "Custom value" &&
+                Require(Descendants(value).Any(row => row.Name == "Custom Value" &&
                     row.InputMemory?.Bytes.Length == 8 && row.OutputMemory?.Bytes.Length == 8),
                     "The custom native representation was not labeled or preserved.");
                 asynchronous.Add(call);
@@ -153,7 +153,7 @@ public static class RpcInspectorTests
             var table = (DataGrid)grid.FindName("PropertiesGrid");
             var properties = table.Items.Cast<ParameterProperty>();
             Require(table.ActualWidth >= 1000 && (current.TryGetProperty("rpc", out _) ?
-                properties.Any(row => row.Name == "RPC procedure") : properties.Any(row => row.Parameter == 1)),
+                properties.Any(row => row.Name == "RPC Procedure") : properties.Any(row => row.Parameter == 1)),
                 "RPC rows were clipped under display scaling.");
             host.Child = null;
         }

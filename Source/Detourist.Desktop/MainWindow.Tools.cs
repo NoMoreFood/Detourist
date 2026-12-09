@@ -55,17 +55,17 @@ public partial class MainWindow
         ["#1F4A3A", "#4A2A4F", "#1F3F5C", "#5A3320", "#3F4A1F", "#4F2630"];
     private static readonly Suggestion[] FilterKeys =
     [
-        new("tid:", "thread"), new("pid:", "process"), new("id:", "call"), new("result:", "return value"),
-        new("error:", "thread LastError"), new("duration>", "elapsed time, in us, ms or s"),
-        new("duration<", "shorter than, in us, ms or s"),
-        new("adjusted>", "time excluding capture work, in us, ms or s"),
-        new("adjusted<", "shorter adjusted time, in us, ms or s"), new("depth:", "nesting level"),
-        new("caller:", "caller address or range"), new("text:", "captured strings"), new("arg:", "argument value"),
-        new("value:", "argument or return value"), new("from:", "module that made the call"),
-        new("from:app", "calls made by the application's own modules"),
-        new("after:", "seconds since the capture started"), new("before:", "seconds since the capture started"),
-        new("under:", "calls nested in a call"), new("parent:", "direct children of a call"),
-        new("module:", "API module"), new("name:", "API name")
+        new("tid:", "Thread"), new("pid:", "Process"), new("id:", "Call"), new("result:", "Return Value"),
+        new("error:", "Thread LastError"), new("duration>", "Elapsed Time, in us, ms or s"),
+        new("duration<", "Shorter Than, in us, ms or s"),
+        new("adjusted>", "Time Excluding Capture Work, in us, ms or s"),
+        new("adjusted<", "Shorter Adjusted Time, in us, ms or s"), new("depth:", "Nesting Level"),
+        new("caller:", "Caller Address or Range"), new("text:", "Captured Strings"), new("arg:", "Argument Value"),
+        new("value:", "Argument or Return Value"), new("from:", "Module That Made the Call"),
+        new("from:app", "Calls Made by the Application's Own Modules"),
+        new("after:", "Seconds Since the Capture Started"), new("before:", "Seconds Since the Capture Started"),
+        new("under:", "Calls Nested in a Call"), new("parent:", "Direct Children of a Call"),
+        new("module:", "API Module"), new("name:", "API Name")
     ];
     private const int TimelineDebounceMs = 150;
     private const int RecentFilterLimit = 12;
@@ -252,7 +252,7 @@ public partial class MainWindow
             var state = await owner.Open(request);
             while (!state.Flag("complete") && generation == findGeneration && !closing)
             {
-                FindStatus.Text = $"{state.Number("count"):N0}+ matches…";
+                FindStatus.Text = $"{state.Number("count"):N0}+ Matches…";
                 state = await owner.Advance(metadata: false);
             }
             if (generation != findGeneration || closing)
@@ -273,7 +273,7 @@ public partial class MainWindow
 
     private void ShowMatches(long count)
     {
-        FindStatus.Text = count == 0 ? "No matches" : $"{count:N0} {(count == 1 ? "match" : "matches")}";
+        FindStatus.Text = count == 0 ? "No Matches" : $"{count:N0} {(count == 1 ? "Match" : "Matches")}";
         FindNextButton.IsEnabled = FindPreviousButton.IsEnabled = count > 0;
     }
 
@@ -497,7 +497,7 @@ public partial class MainWindow
                 SummaryGrid.Columns[index].SortDirection = directions[index];
             foreach (var row in rows)
                 if (chosen.Contains((row.Module, row.Name))) SummaryGrid.SelectedItems.Add(row);
-            summaryText = $"{rows.Count:N0} {(rows.Count == 1 ? "API" : "APIs")} · {listed:N0} calls";
+            summaryText = $"{rows.Count:N0} {(rows.Count == 1 ? "API" : "APIs")} · {listed:N0} Calls";
             nextSummary = DateTime.UtcNow.AddSeconds(3);
         }
         finally
@@ -589,7 +589,7 @@ public partial class MainWindow
         if (client is null || view == 0 || !viewComplete || exporting || calls.Count == 0) return;
         var dialog = new SaveFileDialog
         {
-            Title = "Export listed calls", Filter = "CSV (*.csv)|*.csv|JSON (*.json)|*.json", DefaultExt = ".csv",
+            Title = "Export Listed Calls", Filter = "CSV (*.csv)|*.csv|JSON (*.json)|*.json", DefaultExt = ".csv",
             FileName = Path.GetFileNameWithoutExtension(database) + "-calls", AddExtension = true,
             OverwritePrompt = true
         };
@@ -716,8 +716,8 @@ public partial class MainWindow
         var menu = ToolbarMenu(FilterMenuButton);
         foreach (var (label, filter, failures) in new[]
         {
-            ("Slow calls (>1 ms)", "duration>1ms", false),
-            ("Failures except buffer-size errors", "-error:122|234 -result:0xC0000023|0x80000005", true)
+            ("Slow Calls (>1 ms)", "duration>1ms", false),
+            ("Failures Except Buffer-Size Errors", "-error:122|234 -result:0xC0000023|0x80000005", true)
         })
         {
             AddMenuItem(menu, label, async () =>
@@ -897,7 +897,8 @@ public partial class MainWindow
                 "Stop recording this syscall's events. API calls and existing events are retained.");
         var category = categories.FirstOrDefault(item => item.Id == call.CategoryId);
         if (category is not null)
-            AddMenuItem(menu, $"Exclude Category: {category.Name}", async () => await ApplyCaptureExclusion(null, category),
+            AddMenuItem(menu, $"Exclude Category: {category.Label}",
+                async () => await ApplyCaptureExclusion(null, category),
                 (settings.CategoryMask & category.Mask) != 0,
                 "Stop recording this category in every process. Existing calls are retained.");
         return menu;
@@ -909,10 +910,10 @@ public partial class MainWindow
         var menu = ToolbarMenu(CaptureModeButton);
         foreach (var (mode, label, description) in new[]
         {
-            ("triage", "Fast triage", "Typed hooks, stacks, runtime helpers excluded; display calls from app modules."),
-            ("io", "File / registry / network I/O", "Typed hooks, stacks, runtime helpers excluded; capture files, " +
+            ("triage", "Fast Triage", "Typed hooks, stacks, runtime helpers excluded; display calls from app modules."),
+            ("io", "File / Registry / Network I/O", "Typed hooks, stacks, runtime helpers excluded; capture files, " +
                 "registry, processes, threads and networking."),
-            ("broad", "Broad trace", "Broad coverage, stacks, all sources and categories; no API exclusions.")
+            ("broad", "Broad Trace", "Broad coverage, stacks, all sources and categories; no API exclusions.")
         })
         {
             AddMenuItem(menu, label, () =>
@@ -921,8 +922,8 @@ public partial class MainWindow
                 settings.ApplyMode(mode);
                 settings.Save();
                 UpdateActions();
-                StatusText.Text = $"Next capture: {label} · stacks on · " +
-                    (settings.InstructionEngine ? "broad coverage" : "typed hooks");
+                StatusText.Text = $"Next Capture: {label} · Stacks On · " +
+                    (settings.InstructionEngine ? "Broad Coverage" : "Typed Hooks");
             }, tip: description +
                 " Replaces the engine, stack setting, source/category selections and API exclusions.");
         }
@@ -939,7 +940,7 @@ public partial class MainWindow
             (value.Number("flags") & (long)ValueFlags.Truncated) != 0);
         StackStatus.Text = count == 0 ? (call.Number("flags") & (long)EventFlags.StackUnavailable) != 0 ?
             "Full stack unavailable at this call site." : "No stack recorded. Enable stacks before capturing." :
-            $"{count} frames{(partial ? " · partial stack" : "")} · app frames highlighted";
+            $"{count} Frames{(partial ? " · Partial Stack" : "")} · App Frames Highlighted";
     }
 
     private void StackContextOpening(object sender, ContextMenuEventArgs e)

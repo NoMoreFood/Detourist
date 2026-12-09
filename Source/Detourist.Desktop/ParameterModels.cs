@@ -151,8 +151,8 @@ public sealed record MemorySnapshot(int Kind, uint Flags, ulong OriginalBytes, b
         ValueKind.FindData => "WIN32_FIND_DATAW", ValueKind.ProcessInformation => "PROCESS_INFORMATION",
         ValueKind.Stack => "Stack", ValueKind.ObjectAttributes => "OBJECT_ATTRIBUTES",
         ValueKind.IoStatus => "IO_STATUS_BLOCK", ValueKind.SafeArray => "SAFEARRAY",
-        ValueKind.SafeArrayData => "Automation elements", ValueKind.PropertyVector => "Property vector",
-        ValueKind.PropertyVectorData => "Property elements", _ => $"byte[{Bytes.Length}]"
+        ValueKind.SafeArrayData => "Automation Elements", ValueKind.PropertyVector => "Property Vector",
+        ValueKind.PropertyVectorData => "Property Elements", _ => $"byte[{Bytes.Length}]"
     };
     public string Size => OriginalBytes > 0 ?
         $"{Bytes.Length:N0} / {OriginalBytes:N0} bytes" : $"{Bytes.Length:N0} bytes";
@@ -243,9 +243,9 @@ public sealed class ParameterProperty : INotifyPropertyChanged
     public string EditText => InvalidText ?? Type.Format(EditedValue, Hex);
     public string ValueText => Editable ? EditText : Output.HasValue || OutputMemory is not null ||
         !Input.HasValue && InputMemory is null ? OutputText : InputText;
-    public string Note => Error ?? (Modified ? "Modified · applied on continue" : Editable ?
-        $"{Type.Bits}-bit value · applied on continue" : InputMemory is not null || OutputMemory is not null ?
-        "Captured memory · read only" : "Captured value · read only");
+    public string Note => Error ?? (Modified ? "Modified · Applied on Continue" : Editable ?
+        $"{Type.Bits}-Bit Value · Applied on Continue" : InputMemory is not null || OutputMemory is not null ?
+        "Captured Memory · Read Only" : "Captured Value · Read Only");
 
     public void Refresh() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(null));
 }

@@ -391,7 +391,7 @@ public static partial class Program
         // A macro-built TraceLogging event decodes every field from its own provider and event metadata.
         var call = captures.RootElement[0];
         var nodes = Flatten(ParameterValues.Build(call));
-        var decoded = nodes.Single(value => value.Name == "TraceLogging event");
+        var decoded = nodes.Single(value => value.Name == "TraceLogging Event");
         Require(decoded.InputText == "Detourist.TraceLogging/DetouristEvent",
             "A TraceLogging event lost its provider or event name.");
         var expected = new (string Name, string Text)[]
@@ -680,7 +680,7 @@ public static partial class Program
             if (!encoded && (new ParameterType("UInt64").Parse(call.Text("result"), true) &
                 uint.MaxValue) == uint.MaxValue)
                 Require(nodes.Where(node => node.Parameter == 2 || node.Level > 0 &&
-                    node.Name == "Decoded value").All(node => node.OutputMemory is null && node.Output is null),
+                    node.Name == "Decoded Value").All(node => node.OutputMemory is null && node.Output is null),
                     "A failed BER decode exposed stale output values.");
             Require(rows.Count(row => row.Parameter >= 0) == call.Items("arguments").Length,
                 "BER format inference concealed unresolved raw slots.");
@@ -1022,7 +1022,7 @@ public static class PositionalRecordInspectorTests
             grid.Arrange(new Rect(0, 0, 640, 480));
             grid.UpdateLayout();
             var controls = Program.VisualTree(grid);
-            controls.OfType<Button>().Single(value => Equals(value.ToolTip, "Expand all properties"))
+            controls.OfType<Button>().Single(value => Equals(value.ToolTip, "Expand All Properties"))
                 .RaiseEvent(new RoutedEventArgs(System.Windows.Controls.Primitives.ButtonBase.ClickEvent));
             grid.UpdateLayout();
             foreach (var type in new[] { "ANSI_STRING", "UNICODE_STRING" })
@@ -1096,11 +1096,11 @@ public static class ScanFormatInspectorTests
                 "A multibyte character prefix was presented as a complete output.");
             if (destination.GetProperty("buffer").GetBoolean())
                 Require(argument.Name.Contains("buffer[", StringComparison.Ordinal) &&
-                    nodes.Any(value => value.TypeName == "Raw capture" && value.OutputMemory is { Kind: 0 } memory &&
+                    nodes.Any(value => value.TypeName == "Raw Capture" && value.OutputMemory is { Kind: 0 } memory &&
                         memory.OriginalBytes == (ulong)expected.Length && value.Children.Count == 0),
                     "A native cross-encoding buffer was presented as a contiguous scanned string.");
             if (destination.Text("type") is "char *" or "wchar_t *") continue;
-            var scalarValue = nodes.Single(value => value.Name == (count ? "Count" : "Scanned value"));
+            var scalarValue = nodes.Single(value => value.Name == (count ? "Count" : "Scanned Value"));
             var scalarBytes = new byte[8];
             expected.CopyTo(scalarBytes, 0);
             Require(scalarValue.Output == BitConverter.ToUInt64(scalarBytes),

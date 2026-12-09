@@ -168,7 +168,7 @@ public static partial class ParameterValues
                 parameter = (index & 1) == 0 ? new($"streams[{(index - 4) / 2}]", "PAVISTREAM") :
                     new($"options[{(index - 5) / 2}]", "LPAVICOMPRESSOPTIONS");
             if (rawSlots && index >= consumedArguments.Length)
-                parameter = new($"ABI slot {index}", "");
+                parameter = new($"ABI Slot {index}", "");
             if (omittedOpenMode && raw && index == modeIndex) parameter = new($"arg{index}", "");
             var (name, type) = parameter;
             var runtimeLayout = runtimeLayouts.GetValueOrDefault(index);
@@ -216,8 +216,8 @@ public static partial class ParameterValues
                 AddCountedFormatString(property, type, captured, countedTypes.GetValueOrDefault(index));
             else AddMemory(property, captured, capturedOutput,
                 ApiMetadata.Type(type) is { Kind: "Pointer", Element: "void" or "VOID" } ? structures : null,
-                scannedScalar || scannedBuffer ? new("Bytes", 0, "Raw capture") :
-                    index == argumentList && type == "va_list" ? new("Bytes", 0, "Raw argument window") :
+                scannedScalar || scannedBuffer ? new("Bytes", 0, "Raw Capture") :
+                    index == argumentList && type == "va_list" ? new("Bytes", 0, "Raw Argument Window") :
                     runtimeLayout,
                 index == argumentList ? listTypes : null, index == argumentList ? listCountedTypes : null,
                 scalarLayout: structureValue);
@@ -228,7 +228,7 @@ public static partial class ParameterValues
                 (index == 1 && functionName is ("RtmAddRoute" or "RtmDeleteRoute") ||
                  index == 2 && functionName == "RtmBlockDeleteRoutes"))
                 foreach (var field in captured.Where(value => value.MemberOffset >= 0))
-                    AddCapturedNode(property, $"field +0x{field.MemberOffset:X}", new(field.TypeName), field, null);
+                    AddCapturedNode(property, $"Field +0x{field.MemberOffset:X}", new(field.TypeName), field, null);
 
             // Sound names remain text when the capture limit cuts off their terminator.
             if (sound && index == 0 && type != "const void *")
@@ -323,7 +323,7 @@ public static partial class ParameterValues
         if (breakpoint && returnStructure && comResult)
             result.Children.Add(new()
             {
-                Name = "Return buffer", SignatureType = new(resultType + " *", Kind: "Pointer"),
+                Name = "Return Buffer", SignatureType = new(resultType + " *", Kind: "Pointer"),
                 Level = 1, Output = returnValue
             });
         rows.Add(result);
@@ -340,7 +340,7 @@ public static partial class ParameterValues
             .FindAll(static value => value.Kind == (int)ValueKind.Stack);
         if (stacks.Count > 0)
         {
-            var stack = new ParameterProperty { Name = "Call stack", SignatureType = new("Stack") };
+            var stack = new ParameterProperty { Name = "Call Stack", SignatureType = new("Stack") };
             var frames = call.Items("stack");
             if (frames.Length == 0) AddMemory(stack, stacks, []);
             else for (var index = 0; index < frames.Length; ++index)
@@ -359,7 +359,7 @@ public static partial class ParameterValues
                 });
                 stack.Children.Add(row);
             }
-            if (stacks.Any(value => value.HasAny(ValueFlags.Truncated))) stack.InputLabel = "Partial stack";
+            if (stacks.Any(value => value.HasAny(ValueFlags.Truncated))) stack.InputLabel = "Partial Stack";
             rows.Add(stack);
         }
         return rows;
@@ -540,7 +540,7 @@ public static partial class ParameterValues
                     AddScannedValue(element, scanned.Type, before, after);
                 for (var region = 0; region < Math.Max(before.Count, after.Count); ++region)
                     AddSnapshot(element, before.ElementAtOrDefault(region), after.ElementAtOrDefault(region),
-                        new("Bytes", 0, "Raw capture"));
+                        new("Bytes", 0, "Raw Capture"));
                 continue;
             }
             foreach (var kind in before.Concat(after).Select(value => value.Kind).Distinct())
@@ -713,7 +713,7 @@ public static partial class ParameterValues
             sample.OriginalBytes > (ulong)arrayType.Size && sample.OriginalBytes % (uint)arrayType.Size == 0)
             layout = CapturedArray(arrayElement, arrayType.Size, sample.OriginalBytes);
         var memory = AddCapturedNode(parent,
-            parent.Children.Count == 0 ? "* value" : $"* region {parent.Children.Count + 1}",
+            parent.Children.Count == 0 ? "* Value" : $"* Region {parent.Children.Count + 1}",
             new(layout?.Name ?? sample?.TypeName ?? "Structure"),
             input, output);
         memory.InputLabel = input is null && output is null ? "<not captured>" : null;
@@ -812,7 +812,7 @@ public static partial class ParameterValues
         var dataOffset = MemorySnapshot.Scalar(sample.Bytes, 16, 4);
         if (dataOffset < 20 || dataOffset > int.MaxValue || dataOffset >= sample.OriginalBytes) return;
         var dataSize = (int)Math.Min(sample.OriginalBytes - dataOffset, int.MaxValue);
-        var data = AddCapturedNode(parent, "Schedule data [0]", new("byte[]"),
+        var data = AddCapturedNode(parent, "Schedule Data [0]", new("byte[]"),
             Slice(input, (int)dataOffset, dataSize), Slice(output, (int)dataOffset, dataSize));
         data.InputLabel = input is null || dataOffset >= (ulong)input.Bytes.Length ? "<not captured>" : null;
         data.OutputLabel = output is null || dataOffset >= (ulong)output.Bytes.Length ? "<not captured>" : null;
@@ -831,7 +831,7 @@ public static partial class ParameterValues
                 ranges.Add($"{start / 4:00}:{start % 4 * 15:00}–{quarter / 4:00}:{quarter % 4 * 15:00}");
                 start = -1;
             }
-            return ranges.Count == 0 ? "No replication" : string.Join(", ", ranges);
+            return ranges.Count == 0 ? "No Replication" : string.Join(", ", ranges);
         }
         string[] days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
         for (var day = 0; day < days.Length && (day + 1) * 24 <= dataSize; ++day)

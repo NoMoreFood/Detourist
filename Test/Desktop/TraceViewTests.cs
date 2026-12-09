@@ -123,7 +123,7 @@ public static partial class Program
             }
             async Task Showing(IReadOnlyList<CallItem> expected, string description)
             {
-                await Until(() => !debounce.IsEnabled && results.Text.EndsWith("total") &&
+                await Until(() => !debounce.IsEnabled && results.Text.EndsWith("Total") &&
                     grid.Items.Count == expected.Count);
                 foreach (var first in new[] { 0, Math.Max(0, expected.Count / 2 - 40),
                     Math.Max(0, expected.Count - 90) }.Distinct())
@@ -143,7 +143,7 @@ public static partial class Program
             bool Named(CallItem call, string text) => call.Name.Contains(text, StringComparison.OrdinalIgnoreCase);
 
             await Showing(all, "The default view is not the complete trace, newest first.");
-            Require(results.Text == $"{total:N0} shown · {total:N0} total" && order.SelectedIndex == 0 &&
+            Require(results.Text == $"{total:N0} Shown · {total:N0} Total" && order.SelectedIndex == 0 &&
                 follow.Visibility == Visibility.Collapsed,
                 "The saved trace reported the wrong counts, order or a live-only control.");
             Require(new[] { "PID / TID", "Function", "Arguments", "Result" }.All(header =>
@@ -166,7 +166,7 @@ public static partial class Program
             var writes = Matching(call => Named(call, "WriteFile"));
             Require(writes.Count > 200, "The filtered fixture is too small.");
             await Showing(writes, "The name filter did not select the matching calls.");
-            Require(results.Text == $"{writes.Count:N0} matching · {total:N0} total",
+            Require(results.Text == $"{writes.Count:N0} Matching · {total:N0} Total",
                 "The filtered view did not report its matching and recorded counts.");
             var position = writes.FindIndex(call => call.Name == "WriteFile" &&
                 call.Summary.Contains("[16/2048 B]"));
@@ -182,7 +182,7 @@ public static partial class Program
                 "Loading call details displaced the inspected call.");
             Require(((TextBlock)main.FindName("DetailSignature")).Text.Contains("lpBuffer") &&
                 ((TextBlock)main.FindName("DetailContext")).Text.Contains("Caller 0x") &&
-                ((TextBlock)main.FindName("DetailSummary")).Text.Contains("elapsed "),
+                ((TextBlock)main.FindName("DetailSummary")).Text.Contains("Elapsed "),
                 "The inspector omitted the resolved signature, call identity or duration.");
             await SaveView(main, "investigation-default");
             await SaveView(main, "investigation-narrow");
@@ -228,15 +228,15 @@ public static partial class Program
 
             // An unmatched filter, an invalid one, and clearing them each leave an accurate view.
             search.Text = "DetouristNoMatchingFunction";
-            await Until(() => grid.Items.Count == 0 && emptyTitle.Text == "No matching calls");
+            await Until(() => grid.Items.Count == 0 && emptyTitle.Text == "No Matching Calls");
             search.Text = "tid:unknown";
-            await Until(() => emptyTitle.Text == "Filter not understood" &&
+            await Until(() => emptyTitle.Text == "Filter Not Understood" &&
                 ((TextBlock)main.FindName("EmptyMessage")).Text.Contains("tid"));
             ((Button)main.FindName("ClearSearchButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await Showing(Matching(call => call.Target == target), "Clearing the filter did not restore the process.");
             ((Button)main.FindName("ResetFilterButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await Showing(all, "Resetting display filters did not restore the recorded view.");
-            Require(process.SelectedIndex == 0 && results.Text == $"{total:N0} shown · {total:N0} total" &&
+            Require(process.SelectedIndex == 0 && results.Text == $"{total:N0} Shown · {total:N0} Total" &&
                 ((Button)main.FindName("ResetFilterButton")).Visibility == Visibility.Collapsed,
                 "Resetting display filters left stale choices or counts.");
 
@@ -266,7 +266,7 @@ public static partial class Program
             order.SelectedIndex = 1;
             await Showing(Enumerable.Reverse(all).ToList(), "Oldest-first order did not begin at the first call.");
             order.SelectedIndex = 2;
-            await Until(() => results.Text.Contains("slowest"));
+            await Until(() => results.Text.Contains("Slowest"));
             var slowest = await Rows(0, 60);
             Require(slowest.All(call => call.DurationUs >= 0) && slowest.Zip(slowest.Skip(1)).All(pair =>
                 pair.First.DurationUs >= pair.Second.DurationUs) &&
@@ -311,7 +311,7 @@ public static partial class Program
             var findStatus = (TextBlock)main.FindName("FindStatus");
             Invoke("OpenFind");
             findText.Text = "WriteFile";
-            await Until(() => findStatus.Text == $"{writes.Count:N0} matches");
+            await Until(() => findStatus.Text == $"{writes.Count:N0} Matches");
             var firstWrite = all.IndexOf(writes[0]);
             await Until(() => list.At(firstWrite).MarkSlot == 1);
             var nearby = await Rows(Math.Max(0, firstWrite - 20), 60);
@@ -333,7 +333,7 @@ public static partial class Program
             await Until(() => findStatus.Text.StartsWith("Filter", StringComparison.Ordinal));
             Require(grid.Items.Count == total, "Find text that is not understood disturbed the list.");
             findText.Text = "WriteFile";
-            await Until(() => findStatus.Text == $"{writes.Count:N0} matches" && list.At(firstWrite).MarkSlot == 1);
+            await Until(() => findStatus.Text == $"{writes.Count:N0} Matches" && list.At(firstWrite).MarkSlot == 1);
 
             // A highlight rule keeps its own color beside the find text until it is removed.
             var firstRead = all.IndexOf(reads.First(call => call.Name == "ReadFile"));
@@ -356,14 +356,14 @@ public static partial class Program
             var nested = await Count($"under:{child.Target}.{child.Parent}");
             Action((CallItem)grid.SelectedItem, "Show Nested Calls").RaiseEvent(click);
             await Until(() => search.Text == $"under:{child.Target}.{child.Parent}" &&
-                results.Text == $"{nested:N0} matching · {total:N0} total");
+                results.Text == $"{nested:N0} Matching · {total:N0} Total");
             Require(nested > 1 && (await Rows((int)nested - 1, 1))[0].Id == child.Parent,
                 "Nested calls did not begin with the call that made them.");
             await ClearSearch("Clearing the nesting filter did not restore the recorded view.");
             var anchor = all[total / 2];
             Action(anchor, "Show Calls From Here").RaiseEvent(click);
             await Until(() => search.Text.StartsWith("after:", StringComparison.Ordinal) &&
-                results.Text.Contains("matching"));
+                results.Text.Contains("Matching"));
             Require(grid.Items.Count > total / 2 && grid.Items.Count <= total / 2 + 30 &&
                 (await Rows(total / 2, 1))[0].Id == anchor.Id, "The time filter did not start at the chosen call.");
             Action(anchor, "Set Time Reference").RaiseEvent(click);
@@ -377,7 +377,7 @@ public static partial class Program
             await ClearSearch("Clearing the time filter did not restore the recorded view.");
             var handle = all.First(call => call.Name == "CreateFileW" && !call.IsFailure && call.DurationUs >= 0);
             Action(handle, "Follow Result:").RaiseEvent(click);
-            await Until(() => search.Text == "value:" + handle.Result && results.Text.Contains("matching"));
+            await Until(() => search.Text == "value:" + handle.Result && results.Text.Contains("Matching"));
             Require(grid.Items.Count > 1 && grid.Items.Count == await Count("value:" + handle.Result),
                 "Following a result did not list the calls that used it.");
 
@@ -389,7 +389,7 @@ public static partial class Program
                 (await Rows(0, 90)).Any(call => call.Caller.Contains("+0x", StringComparison.Ordinal)),
                 "Callers were not attributed to recorded modules.");
             fromApp.IsChecked = true;
-            await Until(() => search.Text == "from:app" && results.Text == $"{own:N0} matching · {total:N0} total");
+            await Until(() => search.Text == "from:app" && results.Text == $"{own:N0} Matching · {total:N0} Total");
             search.Text = "";
             await Until(() => fromApp.IsChecked == false);
             await Showing(all, "Clearing the caller filter did not restore the recorded view.");
@@ -398,7 +398,7 @@ public static partial class Program
             var summaryCheck = (CheckBox)main.FindName("SummaryCheck");
             var summaryGrid = (DataGrid)main.FindName("SummaryGrid");
             summaryCheck.IsChecked = true;
-            await Until(() => results.Text.EndsWith($"{total:N0} calls", StringComparison.Ordinal));
+            await Until(() => results.Text.EndsWith($"{total:N0} Calls", StringComparison.Ordinal));
             var apis = summaryGrid.Items.Cast<SummaryItem>().ToList();
             Require(apis.Sum(api => api.Calls) == total && apis.Sum(api => api.Failed) == all.Count(call =>
                 call.IsFailure) && apis.Zip(apis.Skip(1)).All(pair => pair.First.Calls >= pair.Second.Calls) &&
@@ -430,7 +430,7 @@ public static partial class Program
             var files = Matching(call => Named(call, "File"));
             search.Text = "File";
             summaryCheck.IsChecked = true;
-            await Until(() => results.Text.EndsWith($" · {files.Count:N0} calls", StringComparison.Ordinal));
+            await Until(() => results.Text.EndsWith($" · {files.Count:N0} Calls", StringComparison.Ordinal));
             var hidden = summaryGrid.Items.Cast<SummaryItem>().Where(api => api.Name is "WriteFile" or "ReadFile")
                 .ToArray();
             Require(hidden.Length >= 2, "The summary fixture needs multiple file APIs.");
@@ -441,7 +441,7 @@ public static partial class Program
                 "Opening a selected row's menu discarded the other selected APIs.");
             menuItems.Single(item => Equals(item.Header, $"Hide {hidden.Length} APIs")).RaiseEvent(click);
             var remaining = files.Count - hidden.Sum(api => api.Calls);
-            await Until(() => results.Text.EndsWith($" · {remaining:N0} calls", StringComparison.Ordinal));
+            await Until(() => results.Text.EndsWith($" · {remaining:N0} Calls", StringComparison.Ordinal));
             Require(summaryCheck.IsChecked == true && search.Text.StartsWith("File -", StringComparison.Ordinal) &&
                 summaryGrid.Items.Cast<SummaryItem>().All(api => api.Name is not ("WriteFile" or "ReadFile")),
                 "Hiding the selected APIs did not preserve the filter and the remaining summary rows.");
@@ -703,7 +703,7 @@ public static partial class Program
             var live = typeof(MainWindow).GetField("live", BindingFlags.Instance | BindingFlags.NonPublic)!;
             live.SetValue(main, true);
             Invoke("UpdateActions");
-            await Until(() => grid.Items.Count > 0 && results.Text.EndsWith("total"));
+            await Until(() => grid.Items.Count > 0 && results.Text.EndsWith("Total"));
             Require(follow.Visibility == Visibility.Visible && follow.IsChecked == true,
                 "A live capture did not offer following or started paused.");
             var followed = grid.Items.Count;
@@ -728,7 +728,7 @@ public static partial class Program
             // Slowest-first holds its ranked snapshot during live capture while total call counts continue advancing.
             order.SelectedIndex = 2;
             await Until(() => grid.Items.Count >= held && grid.SelectedItem is CallItem slowestKept &&
-                slowestKept.Id == inspected.Id && results.Text.EndsWith("total"));
+                slowestKept.Id == inspected.Id && results.Text.EndsWith("Total"));
             var slowestCount = grid.Items.Count;
             var slowestTop = (await Rows(0, 1))[0].Id;
             var slowestStatus = results.Text;
@@ -740,7 +740,7 @@ public static partial class Program
             // Chronological order keeps growing at its end without disturbing the inspected call.
             order.SelectedIndex = 1;
             await Until(() => grid.Items.Count > slowestCount && grid.SelectedItem is CallItem kept &&
-                kept.Id == inspected.Id && results.Text.EndsWith("total"));
+                kept.Id == inspected.Id && results.Text.EndsWith("Total"));
             var growing = grid.Items.Count;
             await Until(() => grid.Items.Count > growing && (bool)live.GetValue(main)!);
             Require(grid.SelectedItem is CallItem still && still.Id == inspected.Id && title.Text == inspected.Name,
@@ -756,11 +756,11 @@ public static partial class Program
                 .Single(item => item.Header.ToString()!.StartsWith(header, StringComparison.Ordinal));
             bool Busy() => Field("busy") is true;
             Action(inspected, "Show Only API:").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-            await Until(() => search.Text == "=WriteFile" && results.Text.Contains("matching"));
+            await Until(() => search.Text == "=WriteFile" && results.Text.Contains("Matching"));
             Action(inspected, "Show Only Thread").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             await Until(() => thread.SelectedItem is FilterItem chosen && chosen.Id == inspected.Tid);
             ((Button)main.FindName("ResetFilterButton")).RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            await Until(() => search.Text.Length == 0 && results.Text.Contains("shown"));
+            await Until(() => search.Text.Length == 0 && results.Text.Contains("Shown"));
 
             // A real syscall row exposes a separate exclusion while its API action still covers every layer.
             var nativeMenuPath = Environment.GetEnvironmentVariable("DETOURIST_NATIVE_MENU_CAPTURE");
@@ -792,7 +792,7 @@ public static partial class Program
             Action(inspected, "Exclude API:").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             await Until(() => captureSettings.ExcludedApis.Contains(inspected.Name) && !Busy());
             Require(((Button)main.FindName("CaptureFiltersButton")).Visibility == Visibility.Visible &&
-                ((TextBlock)main.FindName("CaptureFiltersText")).Text.Contains("1 API excluded"),
+                ((TextBlock)main.FindName("CaptureFiltersText")).Text.Contains("1 API Excluded"),
                 "An active capture exclusion was not shown on the main window.");
             await Task.Delay(250);
             var frozenWrites = await mainClient.Send("page", new { database, api = "WriteFile", limit = 1 });
@@ -833,7 +833,7 @@ public static partial class Program
                 "Clearing capture exclusions did not resume the selected API.");
             Console.WriteLine("API and category context exclusions preserved history; exclusions were cleared live.");
             await Until(() => (bool)live.GetValue(main)! == false &&
-                ((TextBlock)main.FindName("StateText")).Text == "CAPTURE ENDED" && results.Text.EndsWith("total"));
+                ((TextBlock)main.FindName("StateText")).Text == "Capture Ended" && results.Text.EndsWith("Total"));
             status = await mainClient.Send("status");
             Require(status.Number("calls") > 1000, "The live fixture is too small.");
             all = await Reference(database);

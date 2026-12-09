@@ -20,7 +20,7 @@ public static class SymbolInspectorTests
             var item = CallItem.FromJson(call);
             Require(item.Caller == call.Text("callerDisplay", call.Text("callerText")),
                 "The call list dropped the resolved caller or its address fallback.");
-            var stack = ParameterValues.Build(call).Single(value => value.Name == "Call stack");
+            var stack = ParameterValues.Build(call).Single(value => value.Name == "Call Stack");
             var frames = call.Items("stack");
             Require(stack.Children.Count == frames.Length, "The inspector dropped a recorded stack frame.");
             for (var index = 0; index < frames.Length; ++index)
@@ -32,7 +32,7 @@ public static class SymbolInspectorTests
                         "The source location is missing from the stack frame.");
                 else Require(frame.Children.Count == 0, "An unresolved frame retained a stale source location.");
             }
-            if (stack.InputLabel == "Partial stack") partial = call;
+            if (stack.InputLabel == "Partial Stack") partial = call;
             if (call.Text("symbolState") == "resolved") resolved = call;
         }
         Require(resolved.ValueKind == JsonValueKind.Object && partial.ValueKind == JsonValueKind.Object,
@@ -54,14 +54,14 @@ public static class SymbolInspectorTests
         }
         Require(resolved.Items("stack").Any(frame => frame.Flag("application")),
             "The resolved stack fixture has no application frames.");
-        Require(((TextBlock)main.FindName("StackStatus")).Text.Contains("partial stack"),
+        Require(((TextBlock)main.FindName("StackStatus")).Text.Contains("Partial Stack"),
             "The stack tab did not identify a partial stack.");
         showStack.Invoke(main, [resolved]);
         ((TabItem)main.FindName("StackTab")).IsSelected = true;
         var parameters = (ParameterGrid)main.FindName("Parameters");
         parameters.ShowCall(resolved);
         Require(((DataGrid)parameters.FindName("PropertiesGrid")).Items.Cast<ParameterProperty>()
-            .All(row => row.Name != "Call stack"), "The main parameters tab duplicated the dedicated stack tab.");
+            .All(row => row.Name != "Call Stack"), "The main parameters tab duplicated the dedicated stack tab.");
         var mainContent = (FrameworkElement)main.Content;
         main.Content = null;
         var mainHost = new Border { Child = mainContent, Background = main.Background };
@@ -103,8 +103,8 @@ public static class SymbolInspectorTests
                     value.InputLabel == resolved.Items("stack")[0].Text("display")),
                 "The resolved stack rows collapsed under display scaling.");
             grid.ShowCall(partial);
-            Require(table.Items.Cast<ParameterProperty>().Single(value => value.Name == "Call stack").InputLabel ==
-                "Partial stack", "Changing calls retained a stale stack label.");
+            Require(table.Items.Cast<ParameterProperty>().Single(value => value.Name == "Call Stack").InputLabel ==
+                "Partial Stack", "Changing calls retained a stale stack label.");
             host.Child = null;
         }
 
@@ -119,9 +119,9 @@ public static class SymbolInspectorTests
         var dialog = new SettingsWindow(settings, catalog, categories, false);
         var tabs = Descendants(dialog).OfType<TabControl>().Single();
         var stacks = Descendants(dialog).OfType<CheckBox>().Single(value =>
-            Equals(value.Content, "Capture available stacks"));
+            Equals(value.Content, "Capture Available Stacks"));
         var engine = Descendants(dialog).OfType<ComboBox>().Single(value =>
-            System.Windows.Automation.AutomationProperties.GetName(value) == "Capture engine");
+            System.Windows.Automation.AutomationProperties.GetName(value) == "Capture Engine");
         foreach (var index in new[] { 0, 1 })
         {
             engine.SelectedIndex = index;

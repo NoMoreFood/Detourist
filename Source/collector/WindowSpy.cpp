@@ -141,26 +141,26 @@ Json SpyProperties(DWORD pid, DWORD tid, HWND window)
             {WS_HSCROLL, "WS_HSCROLL"}, {WS_SYSMENU, "WS_SYSMENU"}, {WS_THICKFRAME, "WS_THICKFRAME"},
             {WS_GROUP, style & WS_CHILD ? "WS_GROUP" : "WS_MINIMIZEBOX"},
             {WS_TABSTOP, style & WS_CHILD ? "WS_TABSTOP" : "WS_MAXIMIZEBOX"}}));
-        add("Extended style", flags(extended, {{WS_EX_DLGMODALFRAME, "WS_EX_DLGMODALFRAME"},
+        add("Extended Style", flags(extended, {{WS_EX_DLGMODALFRAME, "WS_EX_DLGMODALFRAME"},
             {WS_EX_TOPMOST, "WS_EX_TOPMOST"}, {WS_EX_ACCEPTFILES, "WS_EX_ACCEPTFILES"},
             {WS_EX_TRANSPARENT, "WS_EX_TRANSPARENT"}, {WS_EX_TOOLWINDOW, "WS_EX_TOOLWINDOW"},
             {WS_EX_WINDOWEDGE, "WS_EX_WINDOWEDGE"}, {WS_EX_CLIENTEDGE, "WS_EX_CLIENTEDGE"},
             {WS_EX_CONTEXTHELP, "WS_EX_CONTEXTHELP"}, {WS_EX_APPWINDOW, "WS_EX_APPWINDOW"},
             {WS_EX_LAYERED, "WS_EX_LAYERED"}, {WS_EX_LAYOUTRTL, "WS_EX_LAYOUTRTL"},
             {WS_EX_COMPOSITED, "WS_EX_COMPOSITED"}, {WS_EX_NOACTIVATE, "WS_EX_NOACTIVATE"}}));
-        add("Rectangle (screen pixels)", item["left"].dump() + ", " + item["top"].dump() + " — " +
+        add("Rectangle (Screen Pixels)", item["left"].dump() + ", " + item["top"].dump() + " — " +
             item["right"].dump() + ", " + item["bottom"].dump());
-        add("Client size", item["clientWidth"].dump() + " × " + item["clientHeight"].dump());
+        add("Client Size", item["clientWidth"].dump() + " × " + item["clientHeight"].dump());
         add("Visible", IsWindowVisible(window) ? "Yes" : "No");
         add("Enabled", IsWindowEnabled(window) ? "Yes" : "No");
         add("Unicode", IsWindowUnicode(window) ? "Yes" : "No");
         number("DPI", GetDpiForWindow(window));
         add("Control ID", Hex(static_cast<uintptr_t>(GetWindowLongPtrW(window, GWLP_ID))));
         add("Instance", Hex(GetWindowLongPtrW(window, GWLP_HINSTANCE)));
-        add("Class style", Hex(GetClassLongPtrW(window, GCL_STYLE)));
-        number("Class extra bytes", GetClassLongW(window, GCL_CBCLSEXTRA));
-        number("Window extra bytes", GetClassLongW(window, GCL_CBWNDEXTRA));
-        add("Class atom", Hex(GetClassLongPtrW(window, GCW_ATOM)));
+        add("Class Style", Hex(GetClassLongPtrW(window, GCL_STYLE)));
+        number("Class Extra Bytes", GetClassLongW(window, GCL_CBCLSEXTRA));
+        number("Window Extra Bytes", GetClassLongW(window, GCL_CBWNDEXTRA));
+        add("Class Atom", Hex(GetClassLongPtrW(window, GCW_ATOM)));
         return properties;
     }
     if (tid)
@@ -194,19 +194,19 @@ Json SpyProperties(DWORD pid, DWORD tid, HWND window)
         add("Architecture", machine == IMAGE_FILE_MACHINE_AMD64 ? "x64" :
             machine == IMAGE_FILE_MACHINE_I386 ? "x86" : "Other");
     }
-    number("Priority class", GetPriorityClass(process.get()));
+    number("Priority Class", GetPriorityClass(process.get()));
     DWORD handles = 0;
     if (GetProcessHandleCount(process.get(), &handles)) number("Handles", handles);
-    number("USER objects", GetGuiResources(process.get(), GR_USEROBJECTS));
-    number("GDI objects", GetGuiResources(process.get(), GR_GDIOBJECTS));
+    number("USER Objects", GetGuiResources(process.get(), GR_USEROBJECTS));
+    number("GDI Objects", GetGuiResources(process.get(), GR_GDIOBJECTS));
     FILETIME created{}, ended{}, kernel{}, user{};
     if (GetProcessTimes(process.get(), &created, &ended, &kernel, &user)) times(created, kernel, user);
     PROCESS_MEMORY_COUNTERS memory{sizeof(memory)};
     if (GetProcessMemoryInfo(process.get(), &memory, sizeof(memory)))
     {
-        number("Working set (bytes)", memory.WorkingSetSize);
-        number("Peak working set (bytes)", memory.PeakWorkingSetSize);
-        number("Page faults", memory.PageFaultCount);
+        number("Working Set (Bytes)", memory.WorkingSetSize);
+        number("Peak Working Set (Bytes)", memory.PeakWorkingSetSize);
+        number("Page Faults", memory.PageFaultCount);
     }
     return properties;
 }

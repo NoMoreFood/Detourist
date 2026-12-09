@@ -260,7 +260,7 @@ public static partial class Program
             var architecture = Control<ComboBox>("Architecture");
             var selectedTabs = Elements(window).OfType<TabControl>().Single();
             selectedTabs.SelectedIndex = 1;
-            var typeSearch = Control<TextBox>("Search types by name");
+            var typeSearch = Control<TextBox>("Search Types by Name");
             typeSearch.Text = "SIZE_T";
             architecture.SelectedIndex = 1;
             await Until(() => Elements(window).OfType<DataGrid>().SelectMany(grid => grid.Items.OfType<CatalogType>())
@@ -270,7 +270,7 @@ public static partial class Program
             // Pasting an invalid layout into a stored type must leave the editor and the catalog usable.
             var typeGrid = Elements(window).OfType<DataGrid>().Single(item => item.Items.OfType<CatalogType>().Any());
             typeGrid.SelectedItem = typeGrid.Items.OfType<CatalogType>().Single(item => item.Name == "SIZE_T");
-            var layout = Control<TextBox>("Type layout");
+            var layout = Control<TextBox>("Type Layout");
             var original = layout.Text;
             foreach (var invalid in new[]
             {
@@ -281,11 +281,11 @@ public static partial class Program
                 try
                 {
                     layout.Text = invalid;
-                    Control<Button>("Save type").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
-                    Require(window.IsEnabled && Control<Button>("Revert type").IsEnabled,
+                    Control<Button>("Save Type").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
+                    Require(window.IsEnabled && Control<Button>("Revert Type").IsEnabled,
                         "An invalid type layout reached the catalog writer.");
                 }
-                finally { Control<Button>("Revert type").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent)); }
+                finally { Control<Button>("Revert Type").RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent)); }
                 Require(layout.Text == original, "Reverting an invalid layout did not restore the stored type.");
             }
             architecture.SelectedIndex = 0;
@@ -294,14 +294,14 @@ public static partial class Program
             selectedTabs.SelectedIndex = 0;
             await Until(() => status.Any(text => text.Text.StartsWith("The capture engine accepts")),
                 "The editor did not recheck the selected architecture.");
-            var search = Control<TextBox>("Search functions by name, or module!name");
+            var search = Control<TextBox>("Search Functions by Name, or module!name");
             var grid = Elements(window).OfType<DataGrid>().First();
             search.Text = "libcrypto-3.dll!RAND_bytes";
             await Until(() => grid.Items.OfType<CatalogFunction>().Any(item => item.Name == "RAND_bytes" &&
                 item.Module == "libcrypto-3.dll"), "The function search did not find RAND_bytes.");
             grid.SelectedItem = grid.Items.OfType<CatalogFunction>().First(item => item.Name == "RAND_bytes" &&
                 item.Module == "libcrypto-3.dll");
-            Require(Control<ComboBox>("Failure rule").SelectedIndex == 5 && !Control<Button>("Save function").IsEnabled,
+            Require(Control<ComboBox>("Failure Rule").SelectedIndex == 5 && !Control<Button>("Save Function").IsEnabled,
                 "Selecting a nonpositive failure rule changed the stored convention.");
             search.Text = "kernel32.dll!GetTickCount64";
             await Until(() => grid.Items.OfType<CatalogFunction>().Any(item => item.Name == "GetTickCount64" &&
@@ -319,11 +319,11 @@ public static partial class Program
             window.FontSize = fontSize;
             (window.Width, window.Height) = (1240, 780);
             summary.Text = "Milliseconds since the system started";
-            var save = Control<Button>("Save function");
+            var save = Control<Button>("Save Function");
             Require(save.IsEnabled, "An edited declaration cannot be saved.");
 
             // Maintenance returns to the dispatcher, pauses pending searches and keeps unsaved edits in place.
-            var optimize = Control<Button>("Optimize catalog");
+            var optimize = Control<Button>("Optimize Catalog");
             Require(optimize.IsVisible, "A writable catalog has no optimization action.");
             search.Text += " ";
             optimize.RaiseEvent(new RoutedEventArgs(ButtonBase.ClickEvent));
@@ -398,7 +398,7 @@ public static partial class Program
         try
         {
             Require(Elements(window).OfType<Button>().Single(button =>
-                AutomationProperties.GetName(button) == "Optimize catalog").Visibility == Visibility.Collapsed,
+                AutomationProperties.GetName(button) == "Optimize Catalog").Visibility == Visibility.Collapsed,
                 "A read-only catalog offers optimization.");
             await Until(() => Elements(window).OfType<TextBlock>().Any(text =>
                 text.Text.StartsWith("The capture engine accepts")), "The read-only catalog did not finish loading.");

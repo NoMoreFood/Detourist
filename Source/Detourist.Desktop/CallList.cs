@@ -37,6 +37,7 @@ public sealed class CallItem : INotifyPropertyChanged
     public string Name { get; private set; } = "";
     public string Module { get; private set; } = "";
     public string Category { get; private set; } = "";
+    public string CategoryLabel => DisplayText.Label(Category);
     public int CategoryId { get; private set; }
     public string Summary { get; private set; } = "";
     public string Time { get; private set; } = "";
@@ -55,17 +56,18 @@ public sealed class CallItem : INotifyPropertyChanged
     public bool EntryOnly => (Flags & (long)EventFlags.Continuation) != 0;
     public bool IsRaw => (Flags & (long)EventFlags.RawArguments) != 0;
     public bool IsFailure => (Flags & (long)EventFlags.Failed) != 0;
-    public string ReturnSummary => !Loaded ? "" : $"{State} · {Result} · thread LastError {Error}" +
+    public string StateLabel => DisplayText.Label(State);
+    public string ReturnSummary => !Loaded ? "" : $"{StateLabel} · {Result} · Thread LastError {Error}" +
         (FailureSummary.Length > 0 ? $" · {FailureSummary}" : "");
 
     // The result column already reports calls that are running, unwound or entry only.
     public string CaptureState => IsFailure ? "Failed" : IsRaw && State == "Returned" ? "Raw" :
-        State is "Returned" or "Running" or "Unwound" or "Entry only" ? "" : State;
+        State is "Returned" or "Running" or "Unwound" or "Entry only" ? "" : StateLabel;
     public bool IsPending => Loaded && (DurationUs < 0 || (Flags & (long)EventFlags.AsyncPending) != 0) && !EntryOnly;
     public string Duration => !Loaded ? "" : EntryOnly ? "—" : DurationUs < 0 ? "…" : DurationUs.ToString("N1");
     public string AdjustedDuration => !Loaded ? "" : AdjustedDurationUs < 0 ? "—" :
         AdjustedDurationUs.ToString("N1");
-    public string ResultDisplay => !Loaded ? "" : EntryOnly ? "Entry only" :
+    public string ResultDisplay => !Loaded ? "" : EntryOnly ? "Entry Only" :
         (Flags & (long)EventFlags.Unwound) != 0 ? "Unwound" :
         DurationUs < 0 ? "Running" : IsFailure ? Result + " !" +
             (FailureSummary.Length > 0 ? $" ({FailureSummary})" : "") : Result;
@@ -348,6 +350,7 @@ public sealed record SummaryItem(string Module, string Name, string Category, lo
     double TotalUs, double LongestUs, long Listed)
 {
     public string Function => Module.Length == 0 ? Name : $"{Path.GetFileNameWithoutExtension(Module)}!{Name}";
+    public string CategoryLabel => DisplayText.Label(Category);
     public double Share => Listed > 0 ? Calls * 100.0 / Listed : 0;
     public double TotalMs => TotalUs / 1000;
     public double AverageUs => Returned > 0 ? TotalUs / Returned : 0;

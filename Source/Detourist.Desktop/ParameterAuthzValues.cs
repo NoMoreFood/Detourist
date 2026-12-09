@@ -22,7 +22,7 @@ public static partial class ParameterValues
         var pointer = request.Children.FirstOrDefault(value => value.Name == "ObjectTypeList");
         var table = inputs.FirstOrDefault(value => value.AuditPart == 6);
         if (pointer is null || table is null) return;
-        var array = AddCapturedNode(pointer, "Object types", new("OBJECT_TYPE_LIST[]", Kind: "Array"),
+        var array = AddCapturedNode(pointer, "Object Types", new("OBJECT_TYPE_LIST[]", Kind: "Array"),
             table, null, parent.Hex);
         AddArray(array, CapturedArray("OBJECT_TYPE_LIST", ObjectTypeListSize, table.OriginalBytes), table, null, 0, 0);
         foreach (var guid in inputs.Where(value => value.AuditPart == 7 && value.MemberOffset >= 8))

@@ -10,31 +10,31 @@ public static partial class ParameterValues
         if (!call.TryGetProperty("completion", out var completion)) return;
         var source = (AsyncIoSource)completion.Number("source") switch
         {
-            AsyncIoSource.Result => "Result query", AsyncIoSource.CompletionPort => "Completion port",
-            AsyncIoSource.Apc => "APC", AsyncIoSource.Event => "Event wait",
-            AsyncIoSource.Return => "API return", AsyncIoSource.Rpc => "RPC completion", _ => "Unknown"
+            AsyncIoSource.Result => "Result Query", AsyncIoSource.CompletionPort => "Completion Port",
+            AsyncIoSource.Apc => "APC", AsyncIoSource.Event => "Event Wait",
+            AsyncIoSource.Return => "API Return", AsyncIoSource.Rpc => "RPC Completion", _ => "Unknown"
         };
         var rpc = completion.Number("domain") == (long)AsyncIoDomain.Rpc;
         var root = new ParameterProperty
         {
-            Name = rpc ? "RPC completion" : "I/O completion", SignatureType = new("Completion"),
+            Name = rpc ? "RPC Completion" : "I/O Completion", SignatureType = new("Completion"),
             OutputLabel = rpc ? source : $"{completion.Number("transferred")} bytes · {source}"
         };
         void Add(string name, string type, ulong? value = null, string? text = null) => root.Children.Add(new()
         {
             Name = name, SignatureType = ParameterType.Infer(type), Level = 1, Output = value, OutputLabel = text
         });
-        Add("Final status", completion.Number("domain") == (long)AsyncIoDomain.NtStatus ? "NTSTATUS" : "DWORD",
+        Add("Final Status", completion.Number("domain") == (long)AsyncIoDomain.NtStatus ? "NTSTATUS" : "DWORD",
             ParameterType.ParseHex(completion.Text("status")));
         if (!rpc)
         {
             Add("Transferred", "SIZE_T", (ulong)completion.Number("transferred"));
-            Add("I/O flags", "DWORD", (ulong)completion.Number("ioFlags"));
+            Add("I/O Flags", "DWORD", (ulong)completion.Number("ioFlags"));
         }
-        Add("Observed after", "Duration", text: $"{completion.Decimal("elapsedUs"):N1} µs");
-        Add("Control block", "void *", ParameterType.ParseHex(completion.Text("control")));
-        Add("Observer call", "UINT64", (ulong)completion.Number("observer"));
-        Add("Observer thread", "DWORD", (ulong)completion.Number("tid"));
+        Add("Observed After", "Duration", text: $"{completion.Decimal("elapsedUs"):N1} µs");
+        Add("Control Block", "void *", ParameterType.ParseHex(completion.Text("control")));
+        Add("Observer Call", "UINT64", (ulong)completion.Number("observer"));
+        Add("Observer Thread", "DWORD", (ulong)completion.Number("tid"));
 
         // Completion descriptors retain submission addresses even when the original WSABUF array is gone.
         foreach (var buffer in completion.Items("buffers"))
@@ -62,9 +62,9 @@ public static partial class ParameterValues
             });
             root.Children.Add(row);
         }
-        if (completion.Number("flags") != 0) Add("Descriptors", "Capture state", text:
-            (completion.Number("flags") & (long)ValueFlags.Unreadable) != 0 ? "Some descriptors unreadable" :
-            "Descriptor limit reached");
+        if (completion.Number("flags") != 0) Add("Descriptors", "Capture State", text:
+            (completion.Number("flags") & (long)ValueFlags.Unreadable) != 0 ? "Some Descriptors Unreadable" :
+            "Descriptor Limit Reached");
         rows.Add(root);
     }
 }

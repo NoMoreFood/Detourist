@@ -199,7 +199,7 @@ public static partial class Program
                 Require(((DataGrid)main.FindName("CallsGrid")).Items.Count == 1502 &&
                     ((Border)main.FindName("ErrorBanner")).Visibility != Visibility.Visible,
                     "A superseded slow trace overwrote the current view or left an error.");
-                Require(((TextBlock)main.FindName("StateText")).Text == "PARTIAL CAPTURE" &&
+                Require(((TextBlock)main.FindName("StateText")).Text == "Partial Capture" &&
                     ((TextBlock)main.FindName("StatusText")).Text.Contains("1 child process skipped") &&
                     ((Button)main.FindName("CoverageButton")).Visibility == Visibility.Visible,
                     "Reopening a partial trace did not show its coverage warning.");
@@ -316,16 +316,16 @@ public static partial class Program
                 var findText = (TextBox)main.FindName("FindText");
                 var findStatus = (TextBlock)main.FindName("FindStatus");
                 findText.Text = "WriteFile";
-                await Until(() => findStatus.Text == $"{1503:N0} matches", "The name search did not finish.", 5);
+                await Until(() => findStatus.Text == $"{1503:N0} Matches", "The name search did not finish.", 5);
                 var search = (CallView)Field("foundView").GetValue(main)!;
                 WriteTrace(database, "INSERT INTO calls(target,id,tid,api,started,ended,parent,depth,caller,result," +
                     "error,flags,arguments) SELECT target,1505,tid,api,16030,16032,parent,depth,caller,result," +
                     "error,flags,arguments FROM calls WHERE id=1; UPDATE session SET total_calls=1505;");
                 await ((Task)advance.Invoke(main, [true])!);
-                Require(search.Id != 0 && search.Count == 1504 && findStatus.Text == $"{1504:N0} matches",
+                Require(search.Id != 0 && search.Count == 1504 && findStatus.Text == $"{1504:N0} Matches",
                     "The live search discarded its index or missed the final match.");
                 findText.Text = "ReadFile";
-                await Until(() => findStatus.Text == "1 match", "Changing the search retained stale matches.", 5);
+                await Until(() => findStatus.Text == "1 Match", "Changing the search retained stale matches.", 5);
                 typeof(MainWindow).GetMethod("CloseFind", members)!.Invoke(main, [main, new RoutedEventArgs()]);
 
                 // An unchanged thread list stays in place until another thread joins the capture.
@@ -353,7 +353,7 @@ public static partial class Program
                     arguments = "--protected-child " + gateName, apiMask = 0, followChildren = true,
                     startMinimized = true });
                 live.SetValue(main, true);
-                var beforeChild = await Wait(mainClient, status => stateText.Text == "CAPTURING" &&
+                var beforeChild = await Wait(mainClient, status => stateText.Text == "Capturing" &&
                     (long)records.GetValue(main)! == status.Number("records") &&
                     ((Task)refresh.GetValue(main)!).IsCompleted);
                 gate.Set();
@@ -363,7 +363,7 @@ public static partial class Program
                         ((TraceDiagnostic[])diagnostics.GetValue(main)!).Any(item =>
                             item.Message.Contains("ProcessDynamicCodePolicy")), 10);
                     Require(!partial.Flag("finished") && partial.Number("records") == beforeChild.Number("records") &&
-                        stateText.Text == "PARTIAL CAPTURE",
+                        stateText.Text == "Partial Capture",
                         "A quiet capture did not publish its skipped child before completion.");
                 }
                 finally { gate.Set(); }
@@ -412,7 +412,7 @@ public static partial class Program
                 order.SelectedIndex = order.SelectedIndex == 0 ? 1 : 0;
                 try { await Task.WhenAll(rejected, (Task)Field("openingView").GetValue(main)!); }
                 catch (IOException) { }
-                Require(stateText.Text == "IDLE" && !settings.RecentTraces.Contains(invalid),
+                Require(stateText.Text == "Idle" && !settings.RecentTraces.Contains(invalid),
                     "An unreadable trace survived its replacement view or entered the recent list.");
             }
             finally

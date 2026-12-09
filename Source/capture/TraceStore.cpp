@@ -1354,7 +1354,7 @@ static void DescribeValues(std::wostringstream& output, const std::vector<std::b
         {
             RpcCallInfo info{};
             memcpy(&info, payload.data() + position, sizeof(info));
-            output << L"RPC procedure " << std::dec << info.procedure << L" · " <<
+            output << L"RPC Procedure " << std::dec << info.procedure << L" · " <<
                 (info.flags & RpcNdr64 ? L"NDR64" : L"NDR32");
             if (!(info.flags & RpcDescriptorValid)) output << L" · descriptor unavailable";
             else if (info.flags & RpcPartial) output << L" · partial decoding";
@@ -1367,7 +1367,7 @@ static void DescribeValues(std::wostringstream& output, const std::vector<std::b
         {
             RpcValueInfo info{};
             memcpy(&info, payload.data() + position, sizeof(info));
-            output << L"RPC node " << std::dec << info.node << L" (" << Wide(RpcTypeName(info.type)) << L") ";
+            output << L"RPC Node " << std::dec << info.node << L" (" << Wide(RpcTypeName(info.type)) << L") ";
             position += sizeof(info);
             value.capturedBytes -= sizeof(info);
             if (info.type == RpcValueType::Utf16) value.kind = ValueKind::Utf16;
@@ -1385,27 +1385,27 @@ static void DescribeValues(std::wostringstream& output, const std::vector<std::b
             return result;
         };
         if (value.kind == ValueKind::Stack) output << L"Stack";
-        else if (value.parameter == UINT32_MAX) output << L"Return value";
+        else if (value.parameter == UINT32_MAX) output << L"Return Value";
         else if (value.flags & LdapData)
-            output << L"Parameter " << std::dec << UnpackValueParameter(value.parameter) << L" modification " <<
-                UnpackMemberOffset(value.parameter) << L" part " <<
+            output << L"Parameter " << std::dec << UnpackValueParameter(value.parameter) << L" Modification " <<
+                UnpackMemberOffset(value.parameter) << L" Part " <<
                 ((value.flags >> ValueSubIndexShift) & ValueNibbleMask) <<
-                L" element " << (value.flags >> ValueDetailShift);
+                L" Element " << (value.flags >> ValueDetailShift);
         else if ((value.flags & SyncAllData) && !(value.flags & LdapData))
-            output << L"Parameter " << std::dec << UnpackValueParameter(value.parameter) << L" error " <<
-                UnpackMemberOffset(value.parameter) << L" part " <<
+            output << L"Parameter " << std::dec << UnpackValueParameter(value.parameter) << L" Error " <<
+                UnpackMemberOffset(value.parameter) << L" Part " <<
                 ((value.flags >> ValueSyncAllShift) & ValueNibbleMask);
         else if (value.flags & MemberData)
-            output << L"Parameter " << std::dec << UnpackValueParameter(value.parameter) << L" field +0x" << std::hex <<
+            output << L"Parameter " << std::dec << UnpackValueParameter(value.parameter) << L" Field +0x" << std::hex <<
                 (UnpackMemberOffset(value.parameter) - 1u) << std::dec;
         else if (value.kind == ValueKind::SafeArray || value.kind == ValueKind::SafeArrayData ||
             value.kind == ValueKind::PropertyVector || value.kind == ValueKind::PropertyVectorData ||
             value.flags & (AutomationElement | StringArrayElement))
         {
-            output << L"Parameter " << std::dec << UnpackValueParameter(value.parameter) << L" array " <<
+            output << L"Parameter " << std::dec << UnpackValueParameter(value.parameter) << L" Array " <<
                 UnpackMemberOffset(value.parameter);
             if (value.flags & (AutomationElement | StringArrayElement))
-                output << L" element " << (value.flags >> ValueDetailShift);
+                output << L" Element " << (value.flags >> ValueDetailShift);
         }
         else output << L"Parameter " << std::dec << value.parameter;
         output << L": " << std::dec << value.capturedBytes;
@@ -1447,8 +1447,8 @@ static void DescribeValues(std::wostringstream& output, const std::vector<std::b
         else if (value.kind == ValueKind::ProcessInformation && value.capturedBytes >= pointerSize * 2 + 8)
         {
             output << L"  Process: " << std::dec << field(pointerSize * 2, 4) << L"   Thread: "
-                << field(pointerSize * 2 + 4, 4) << L"\r\n  Process handle: 0x" << std::hex
-                << field(0, pointerSize) << L"   Thread handle: 0x" << field(pointerSize, pointerSize) << L"\r\n";
+                << field(pointerSize * 2 + 4, 4) << L"\r\n  Process Handle: 0x" << std::hex
+                << field(0, pointerSize) << L"   Thread Handle: 0x" << field(pointerSize, pointerSize) << L"\r\n";
         }
         else if (value.kind == ValueKind::IoStatus && value.capturedBytes >= pointerSize * 2)
         {
@@ -1457,9 +1457,9 @@ static void DescribeValues(std::wostringstream& output, const std::vector<std::b
         }
         else if (value.kind == ValueKind::ObjectAttributes && value.capturedBytes >= pointerSize * 6)
         {
-            output << L"  Root directory: 0x" << std::hex << field(pointerSize, pointerSize)
-                << L"\r\n  Name pointer: 0x" << field(pointerSize * 2, pointerSize) << L"\r\n  Attributes: 0x"
-                << field(pointerSize * 3, 4) << L"\r\n  Security descriptor: 0x"
+            output << L"  Root Directory: 0x" << std::hex << field(pointerSize, pointerSize)
+                << L"\r\n  Name Pointer: 0x" << field(pointerSize * 2, pointerSize) << L"\r\n  Attributes: 0x"
+                << field(pointerSize * 3, 4) << L"\r\n  Security Descriptor: 0x"
                 << field(pointerSize * 4, pointerSize) << L"\r\n";
         }
         else
@@ -1486,14 +1486,14 @@ std::wstring DescribeCall(const CallRow& call, int64_t frequency)
         << L"Parameters: " << call.parameters << L"\r\n\r\n";
     if (!call.callerSymbol.name.empty())
     {
-        output << L"Caller symbol: " << Wide(call.callerModule) << L"!" << Wide(call.callerSymbol.name)
+        output << L"Caller Symbol: " << Wide(call.callerModule) << L"!" << Wide(call.callerSymbol.name)
             << L"+0x" << std::hex << call.callerSymbol.displacement << std::dec << L"\r\n";
         if (!call.callerSymbol.source.empty())
             output << Wide(call.callerSymbol.source) << L":" << call.callerSymbol.line << L"\r\n";
     }
     if (!call.stack.empty())
     {
-        output << L"\r\nCALL STACK\r\n";
+        output << L"\r\nCall Stack\r\n";
         for (const auto& frame : call.stack)
         {
             output << L"0x" << std::hex << frame.address << L"  " << Wide(frame.module);
@@ -1505,11 +1505,11 @@ std::wstring DescribeCall(const CallRow& call, int64_t frequency)
     }
     for (uint32_t index = 0; index < call.argumentCount; ++index)
         output << L"  [" << std::dec << index << L"] 0x" << std::hex << call.arguments[index] << L"\r\n";
-    output << L"\r\nINPUT\r\n";
+    output << L"\r\nInput\r\n";
     if (call.flags & StackUnavailable)
         output << L"Full stack unavailable at this runtime or loader call site.\r\n";
     DescribeValues(output, call.input, call.pointerSize);
-    output << L"\r\nOUTPUT\r\n";
+    output << L"\r\nOutput\r\n";
     if (call.flags & Continuation)
         output << L"Context transfer or termination: entry captured; return observation is unavailable.\r\n";
     else if (call.duration < 0) output << L"Call has not returned.\r\n";
@@ -1519,10 +1519,10 @@ std::wstring DescribeCall(const CallRow& call, int64_t frequency)
         if (static_cast<uint32_t>(call.api) < NativeApiStart || IsWin32Api(call.api))
             output << L"   LastError: " << std::dec << call.error;
         output
-            << L"\r\nElapsed duration: " << std::fixed << std::setprecision(1)
+            << L"\r\nElapsed Duration: " << std::fixed << std::setprecision(1)
             << static_cast<double>(call.duration) * 1000000 / static_cast<double>(frequency) << L" us\r\n";
         if (call.adjustedDuration >= 0)
-            output << L"Adjusted duration: " << static_cast<double>(call.adjustedDuration) * 1000000 /
+            output << L"Adjusted Duration: " << static_cast<double>(call.adjustedDuration) * 1000000 /
                 static_cast<double>(frequency) << L" us\r\n";
         if (call.flags & AsyncPending) output << L"Asynchronous operation pending.\r\n";
         if (call.flags & Unwound) output << L"Call unwound without a normal return.\r\n";
@@ -1533,9 +1533,9 @@ std::wstring DescribeCall(const CallRow& call, int64_t frequency)
     if (call.completion.observed)
     {
         const auto& completion = call.completion;
-        output << L"\r\nASYNCHRONOUS COMPLETION\r\nStatus: 0x" << std::hex << completion.status << std::dec;
-        if (completion.domain != AsyncIoDomain::Rpc) output << L"   Bytes transferred: " << completion.transferred;
-        output << L"\r\nObserved after: " << std::fixed << std::setprecision(1)
+        output << L"\r\nAsynchronous Completion\r\nStatus: 0x" << std::hex << completion.status << std::dec;
+        if (completion.domain != AsyncIoDomain::Rpc) output << L"   Bytes Transferred: " << completion.transferred;
+        output << L"\r\nObserved After: " << std::fixed << std::setprecision(1)
             << static_cast<double>(completion.observed - call.timestamp) * 1000000 / static_cast<double>(frequency)
             << L" us   Thread: " << completion.thread << L"\r\n";
         if (call.flags & AsyncCancelled) output << L"Operation cancelled.\r\n";

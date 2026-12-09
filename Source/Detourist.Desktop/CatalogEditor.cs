@@ -45,8 +45,8 @@ public sealed class CatalogStore : IDisposable
     public int PointerSize { get; }
     public static readonly string[] Rules =
     [
-        "No failure convention", "Fails when negative (HRESULT, NTSTATUS)", "Fails when zero (BOOL, handles)",
-        "Fails when all bits are set (-1)", "Fails when non-zero (error codes)", "Fails when zero or negative"
+        "No Failure Convention", "Fails When Negative (HRESULT, NTSTATUS)", "Fails When Zero (BOOL, Handles)",
+        "Fails When All Bits Are Set (-1)", "Fails When Non-Zero (Error Codes)", "Fails When Zero or Negative"
     ];
 
     // An alias follows its source's declaration unless the alias's own plan expects another argument count.
@@ -330,18 +330,18 @@ public sealed class CatalogStore : IDisposable
         lock (gate)
         {
             if (ReadOnly) throw new IOException("This catalog is read-only. Open a writable copy to optimize it.");
-            progress?.Report("Rebuilding catalog indexes…");
+            progress?.Report("Rebuilding Catalog Indexes…");
             Execute("REINDEX");
-            progress?.Report("Compacting the catalog…");
+            progress?.Report("Compacting the Catalog…");
             Execute("VACUUM");
-            progress?.Report("Updating query statistics…");
+            progress?.Report("Updating Query Statistics…");
             Execute("PRAGMA optimize=0x10002");
-            progress?.Report("Checking catalog integrity…");
+            progress?.Report("Checking Catalog Integrity…");
             if (Query("PRAGMA integrity_check") is not [["ok"]] || Query("PRAGMA foreign_key_check").Count != 0)
                 throw new IOException("Catalog integrity or foreign-key validation failed.");
 
             // A busy checkpoint returns a result row instead of a SQLite error.
-            progress?.Report("Reclaiming journal space…");
+            progress?.Report("Reclaiming Journal Space…");
             if (Query("PRAGMA wal_checkpoint(TRUNCATE)") is [[1L, ..]])
                 throw new IOException("The catalog was optimized, but its write-ahead log is still in use. " +
                     "Close other catalog connections and try again.");
@@ -505,7 +505,7 @@ public sealed class CatalogEditorWindow : ToolWindow
     public static string DefaultPath => CatalogDatabase.DefaultPath(8);
     public string CatalogPath => store?.Path ?? "";
 
-    public CatalogEditorWindow(string path) : base("API catalog",
+    public CatalogEditorWindow(string path) : base("API Catalog",
         "Browse every catalog table and edit declarations, failure rules and type layouts. " +
         "Captures use saved changes from their next session.", 1240, 780)
     {
@@ -514,7 +514,7 @@ public sealed class CatalogEditorWindow : ToolWindow
         MinHeight = 560;
         SetRows(Body, GridLength.Auto, Fill);
         var header = new DockPanel { Margin = new(0, 0, 0, 10) };
-        var open = new Button { Content = "_Open catalog…", Margin = new(10, 0, 0, 0) };
+        var open = new Button { Content = "_Open Catalog…", Margin = new(10, 0, 0, 0) };
         DockPanel.SetDock(open, Dock.Right);
         header.Children.Add(open);
         DockPanel.SetDock(optimize, Dock.Right);
@@ -532,7 +532,7 @@ public sealed class CatalogEditorWindow : ToolWindow
             if (Discard()) Load(store.Path);
             else architecture.SelectedIndex = store.PointerSize == 4 ? 1 : 0;
         };
-        Accessible(optimize, "Optimize catalog");
+        Accessible(optimize, "Optimize Catalog");
         optimize.Click += async (_, _) => await Optimize();
         var location = new StackPanel();
         location.Children.Add(file);
@@ -550,7 +550,7 @@ public sealed class CatalogEditorWindow : ToolWindow
         {
             var picker = new OpenFileDialog
             {
-                Title = "Open API catalog", Filter = "API catalog (*.sqlite)|*.sqlite|All files|*.*",
+                Title = "Open API Catalog", Filter = "API Catalog (*.sqlite)|*.sqlite|All Files|*.*",
                 InitialDirectory = Path.GetDirectoryName(CatalogPath)
             };
             if (picker.ShowDialog(this) == true && Discard()) Load(picker.FileName);
@@ -614,34 +614,34 @@ public sealed class CatalogEditorWindow : ToolWindow
 
     private Grid FunctionsTab()
     {
-        var tab = SplitTab(functionSearch, "Search functions by name, or module!name", functions, functionCount,
+        var tab = SplitTab(functionSearch, "Search Functions by Name, or module!name", functions, functionCount,
             out var form, out var actions, out _);
-        functions.Columns.Add(Column("MODULE", nameof(CatalogFunction.Module), 130));
-        functions.Columns.Add(Filling("FUNCTION", nameof(CatalogFunction.Name)));
-        functions.Columns.Add(Column("RESULT", nameof(CatalogFunction.Result), 100));
-        functions.Columns.Add(Column("PLAN", nameof(CatalogFunction.Plan), 72));
+        functions.Columns.Add(Column("Module", nameof(CatalogFunction.Module), 130));
+        functions.Columns.Add(Filling("Function", nameof(CatalogFunction.Name)));
+        functions.Columns.Add(Column("Result", nameof(CatalogFunction.Result), 100));
+        functions.Columns.Add(Column("Plan", nameof(CatalogFunction.Plan), 72));
         form.Children.Add(functionTitle);
         form.Children.Add(Spaced(functionInfo, 12));
-        Label(form, "Result type");
+        Label(form, "Result Type");
         form.Children.Add(Spaced(result, 10));
         Label(form, "Parameters", "One per line: the type, then the name.");
         parameters.Height = 150;
         form.Children.Add(Spaced(parameters, 10));
         Label(form, "Summary", "Leave empty to describe calls by their parameters.");
         form.Children.Add(Spaced(summary, 10));
-        Label(form, "Failure rule");
+        Label(form, "Failure Rule");
         form.Children.Add(Spaced(rule, 10));
-        Label(form, "Rule source", "Documentation or header the failure rule comes from.");
+        Label(form, "Rule Source", "Documentation or header the failure rule comes from.");
         form.Children.Add(Spaced(source, 4));
         actions.Children.Add(saveFunction);
         actions.Children.Add(revertFunction);
-        Accessible(saveFunction, "Save function");
-        Accessible(revertFunction, "Revert function");
-        Accessible(result, "Result type");
+        Accessible(saveFunction, "Save Function");
+        Accessible(revertFunction, "Revert Function");
+        Accessible(result, "Result Type");
         Accessible(parameters, "Parameters");
         Accessible(summary, "Summary");
-        Accessible(rule, "Failure rule");
-        Accessible(source, "Rule source");
+        Accessible(rule, "Failure Rule");
+        Accessible(source, "Rule Source");
         foreach (var box in new[] { result, parameters, summary, source })
             box.TextChanged += (_, _) => FunctionEdited();
         rule.SelectionChanged += (_, _) => FunctionEdited();
@@ -655,29 +655,29 @@ public sealed class CatalogEditorWindow : ToolWindow
 
     private Grid TypesTab()
     {
-        var layoutTab = SplitTab(typeSearch, "Search types by name", types, typeCount, out var form, out var actions,
+        var layoutTab = SplitTab(typeSearch, "Search Types by Name", types, typeCount, out var form, out var actions,
             out var footer);
-        types.Columns.Add(Filling("TYPE", nameof(CatalogType.Name)));
-        types.Columns.Add(Column("KIND", nameof(CatalogType.Kind), 90));
-        types.Columns.Add(Column("BYTES", nameof(CatalogType.Size), 70));
+        types.Columns.Add(Filling("Type", nameof(CatalogType.Name)));
+        types.Columns.Add(Column("Kind", nameof(CatalogType.Kind), 90));
+        types.Columns.Add(Column("Bytes", nameof(CatalogType.Size), 70));
         form.Children.Add(typeTitle);
         form.Children.Add(Spaced(typeInfo, 12));
         Label(form, "Layout", "JSON as the inspector reads it. Field offsets are in bits.");
         layout.Height = 400;
         form.Children.Add(Spaced(layout, 4));
         foreach (var button in new[] { saveType, revertType, deleteType }) actions.Children.Add(button);
-        Accessible(saveType, "Save type");
-        Accessible(revertType, "Revert type");
-        Accessible(deleteType, "Delete type");
-        Accessible(addType, "Add type");
+        Accessible(saveType, "Save Type");
+        Accessible(revertType, "Revert Type");
+        Accessible(deleteType, "Delete Type");
+        Accessible(addType, "Add Type");
         var adding = new StackPanel { Orientation = Orientation.Horizontal, Margin = new(12, 6, 0, 0) };
         newType.Width = 230;
-        adding.Children.Add(Hinted(newType, "New type name"));
+        adding.Children.Add(Hinted(newType, "New Type Name"));
         adding.Children.Add(addType);
         DockPanel.SetDock(adding, Dock.Right);
         footer.Children.Insert(0, adding);
-        Accessible(layout, "Type layout");
-        Accessible(newType, "New type name");
+        Accessible(layout, "Type Layout");
+        Accessible(newType, "New Type Name");
         layout.TextChanged += (_, _) => TypeEdited();
         typeSearch.TextChanged += (_, _) => searchDelay.Start();
         SelectMatch<CatalogType>(types, item => item.Name == typeName,
@@ -711,8 +711,8 @@ public sealed class CatalogEditorWindow : ToolWindow
         bar.Children.Add(tables);
         bar.Children.Add(Hinted(tableFilter, "Show rows with any column containing this text"));
         tableFilter.ToolTip = "Show rows with any column containing this text";
-        Accessible(tables, "Catalog table");
-        Accessible(tableFilter, "Row filter");
+        Accessible(tables, "Catalog Table");
+        Accessible(tableFilter, "Row Filter");
         grid.Children.Add(bar);
         Grid.SetRow(rows, 1);
         grid.Children.Add(rows);
@@ -833,14 +833,14 @@ public sealed class CatalogEditorWindow : ToolWindow
         grid.SelectedItem = found.FirstOrDefault(selected);
         loading = false;
         count.Text = found.Count > Limit ? $"First {Limit:N0} matches; refine the search to see others." :
-            $"{found.Count:N0} match{(found.Count == 1 ? "" : "es")}";
+            $"{found.Count:N0} Match{(found.Count == 1 ? "" : "es")}";
     }
 
     private async void BrowseTable()
     {
         if (store is null || tables.SelectedItem is not string table) return;
         var (filter, current) = (tableFilter.Text, store);
-        rowCount.Text = "Reading rows…";
+        rowCount.Text = "Reading Rows…";
         try
         {
             var data = await Task.Run(() => current.Browse(table, filter, Limit + 1));
@@ -850,7 +850,7 @@ public sealed class CatalogEditorWindow : ToolWindow
             rows.ItemsSource = data.DefaultView;
             rowCount.Text = shown ?
                 $"First {Limit:N0} rows{(filter.Trim().Length > 0 ? " matching the filter" : "")}." :
-                $"{data.Rows.Count:N0} row{(data.Rows.Count == 1 ? "" : "s")}";
+                $"{data.Rows.Count:N0} Row{(data.Rows.Count == 1 ? "" : "s")}";
         }
         catch (IOException error)
         {
@@ -862,8 +862,8 @@ public sealed class CatalogEditorWindow : ToolWindow
     {
         loading = true;
         function = selected;
-        functionTitle.Text = selected is null ? "Select a function" : selected.Variant.Length > 0 ?
-            $"{selected.Name}  ·  COM variant {selected.Variant}" : $"{selected.Module}!{selected.Name}";
+        functionTitle.Text = selected is null ? "Select a Function" : selected.Variant.Length > 0 ?
+            $"{selected.Name}  ·  COM Variant {selected.Variant}" : $"{selected.Module}!{selected.Name}";
         result.Text = selected?.State.Result ?? "";
         parameters.Text = selected is null ? "" : string.Join(Environment.NewLine, selected.State.Signature
             .Split('\n', StringSplitOptions.RemoveEmptyEntries).Select(line => line.Replace('\t', ' ')));
@@ -877,7 +877,7 @@ public sealed class CatalogEditorWindow : ToolWindow
         functionInfo.Text = selected is null ? "Search for a function to see its declaration and capture plan." :
             string.Join(" ", new[]
             {
-                selected.Arguments is { } count ? $"Capture plan: {count} argument{(count == 1 ? "" : "s")}" +
+                selected.Arguments is { } count ? $"Capture Plan: {count} argument{(count == 1 ? "" : "s")}" +
                     (selected.Widths is { Length: > 0 } widths ? $" ({string.Join(", ", widths)} bytes)" : "") +
                     (selected.ResultBytes is 0 ? ", no result." : $", {selected.ResultBytes}-byte " +
                     (selected.FloatingResult ? "floating-point " : "") + "result.") :
@@ -929,7 +929,7 @@ public sealed class CatalogEditorWindow : ToolWindow
         loading = true;
         typeName = name;
         typeLayout = stored;
-        typeTitle.Text = name ?? "Select a type";
+        typeTitle.Text = name ?? "Select a Type";
         layout.Text = stored is null ? "" : JsonNode.Parse(stored)!.ToJsonString(new JsonSerializerOptions
         {
             WriteIndented = true, Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
@@ -962,7 +962,7 @@ public sealed class CatalogEditorWindow : ToolWindow
             return;
         }
         if (delete && MessageBox.Show(this, $"Delete the layout of {name}? Declarations that name it show raw values.",
-            "Delete type", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) !=
+            "Delete Type", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No) !=
                 MessageBoxResult.Yes)
             return;
         var before = typeLayout;
@@ -986,7 +986,7 @@ public sealed class CatalogEditorWindow : ToolWindow
         searchDelay.Stop();
         try
         {
-            await RunOperation("Optimizing catalog…", async () =>
+            await RunOperation("Optimizing Catalog…", async () =>
             {
                 var progress = new Progress<string>(message =>
                 {
@@ -1049,7 +1049,7 @@ public sealed class CatalogEditorWindow : ToolWindow
         // Leaving a changed form asks before its edits are lost.
         var edited = FunctionChanged() ? function!.Name : typeName is not null && saveType.IsEnabled ? typeName : null;
         if (edited is null) return true;
-        var discard = MessageBox.Show(this, $"Discard unsaved changes to {edited}?", "API catalog",
+        var discard = MessageBox.Show(this, $"Discard unsaved changes to {edited}?", "API Catalog",
             MessageBoxButton.YesNo, MessageBoxImage.Question, MessageBoxResult.No) == MessageBoxResult.Yes;
         if (discard)
         {

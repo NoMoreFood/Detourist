@@ -22,7 +22,7 @@ public static partial class ParameterValues
             if (sample is null || ApiMetadata.Structure(type) is not { Size: > 0 } layout) continue;
             var extent = RecordedExtent(before, after);
             var array = format is 0 or 3;
-            var region = AddCapturedNode(parent, array ? format == 0 ? "Event data" : "MOF fields" : type,
+            var region = AddCapturedNode(parent, array ? format == 0 ? "Event Data" : "MOF Fields" : type,
                 new(type + (array ? "[]" : ""), Kind: array ? "Array" : "Structure"), before, after);
             if (!array)
             {
@@ -146,7 +146,7 @@ public static partial class ParameterValues
         }
         var bytes = data.ToArray();
         var offset = 0;
-        var node = AddCapturedNode(region, "TraceLogging event", new("TraceLogging event", Kind: "Structure"),
+        var node = AddCapturedNode(region, "TraceLogging Event", new("TraceLogging Event", Kind: "Structure"),
             null, null);
         node.InputLabel = $"{providerName}/{eventName}";
 
@@ -278,7 +278,7 @@ public static partial class ParameterValues
     {
         var (before, after) = FirstSnapshots(inputs, outputs, static value => value.EtwFormat == 5);
         if (before is null && after is null) return;
-        var table = AddCapturedNode(parent, "Argument pairs", new("(PVOID, SIZE_T)[]", Kind: "Array"),
+        var table = AddCapturedNode(parent, "Argument Pairs", new("(PVOID, SIZE_T)[]", Kind: "Array"),
             before, after);
         var bytes = Math.Max(before?.Bytes.Length ?? 0, after?.Bytes.Length ?? 0);
         var width = parent.PointerSize;
@@ -289,7 +289,7 @@ public static partial class ParameterValues
         for (var index = 0; index < count; ++index)
         {
             var offset = index * stride;
-            var pair = AddCapturedNode(table, $"[{index}]", new("Argument pair", Kind: "Structure"),
+            var pair = AddCapturedNode(table, $"[{index}]", new("Argument Pair", Kind: "Structure"),
                 Slice(before, offset, stride), Slice(after, offset, stride), parent.Hex);
             foreach (var (name, type, position) in new[] { ("Pointer", "PVOID", 0), ("Length", "SIZE_T", width) })
             {
@@ -311,7 +311,7 @@ public static partial class ParameterValues
             }
         }
         if ((bytes + stride - 1) / stride > count)
-            AddCapturedNode(table, "Remaining pairs", new("(PVOID, SIZE_T)[]", Kind: "Array"),
+            AddCapturedNode(table, "Remaining Pairs", new("(PVOID, SIZE_T)[]", Kind: "Array"),
                 Slice(before, count * stride, bytes - count * stride),
                 Slice(after, count * stride, bytes - count * stride), parent.Hex);
     }

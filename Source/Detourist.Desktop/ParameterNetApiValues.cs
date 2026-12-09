@@ -78,7 +78,7 @@ public static partial class ParameterValues
             AddNetApiSecurity(parent, inputs, outputs);
             return;
         }
-        var array = AddCapturedNode(parent, "Security descriptors", new("PSECURITY_DESCRIPTOR[]", Kind: "Array"),
+        var array = AddCapturedNode(parent, "Security Descriptors", new("PSECURITY_DESCRIPTOR[]", Kind: "Array"),
             table, null);
         AddArray(array, CapturedArray("PSECURITY_DESCRIPTOR", 8, table.OriginalBytes), table, null, 0, 0);
         foreach (var offset in inputs.Where(value => value.SecurityPart == 0 && value.MemberOffset >= 0)
@@ -99,7 +99,7 @@ public static partial class ParameterValues
         var relative = sample.OriginalBytes == 20 || sample.Bytes.Length >= 4 &&
             (MemorySnapshot.Scalar(sample.Bytes, 2, 2) & SelfRelativeControlFlag) != 0;
         var type = relative ? "SECURITY_DESCRIPTOR_RELATIVE" : "SECURITY_DESCRIPTOR";
-        var descriptor = AddCapturedNode(parent, "Security descriptor", new(type, Kind: "Structure"),
+        var descriptor = AddCapturedNode(parent, "Security Descriptor", new(type, Kind: "Structure"),
             before, after);
         if (ApiMetadata.Structure(type) is { } layout) AddFields(descriptor, layout, before, after);
 
@@ -145,7 +145,7 @@ public static partial class ParameterValues
             offset += bytes;
         }
         if (count > Protocol.MaxExpandedElements || offset < size)
-            AddCapturedNode(acl, "Remaining ACE data", new("byte[]"),
+            AddCapturedNode(acl, "Remaining ACE Data", new("byte[]"),
                 Slice(before, offset, size - offset), Slice(after, offset, size - offset), parent.Hex);
     }
 

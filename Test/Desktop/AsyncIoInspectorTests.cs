@@ -21,7 +21,7 @@ public static class AsyncIoInspectorTests
             Require(!item.IsPending && item.DurationUs >= 0, "Completed I/O still refreshes as pending.");
             var completion = call.GetProperty("completion");
             var rows = ParameterValues.Build(call);
-            var row = rows.Single(value => value.Name == "I/O completion");
+            var row = rows.Single(value => value.Name == "I/O Completion");
             Require(row.Children.Single(value => value.Name == "Transferred").Output ==
                 (ulong)completion.Number("transferred"), "The inspector changed the completion transfer count.");
             var buffers = row.Children.Where(value => value.Name.StartsWith("Buffer ")).ToArray();
@@ -74,7 +74,7 @@ public static class AsyncIoInspectorTests
                 "The completion inspector collapsed under display scaling.");
             var table = (DataGrid)grid.FindName("PropertiesGrid");
             Require(table.ActualWidth >= 1000 && table.Items.Cast<ParameterProperty>()
-                .Any(value => value.Name == "I/O completion"), "The completion rows were clipped from the inspector.");
+                .Any(value => value.Name == "I/O Completion"), "The completion rows were clipped from the inspector.");
             var bitmap = new RenderTargetBitmap((int)size.Width, (int)size.Height, 96, 96, PixelFormats.Pbgra32);
             bitmap.Render(host);
             var pixels = new byte[(int)size.Width * (int)size.Height * 4];
