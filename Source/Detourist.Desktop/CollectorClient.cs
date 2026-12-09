@@ -10,6 +10,8 @@ namespace Detourist.Desktop;
 public sealed class CollectorClient : IAsyncDisposable
 {
     private const string DisconnectedMessage = "The capture service disconnected. The target is being released.";
+    private const int MaxCollectorRequestBytes = 2 * 1024 * 1024;
+    private const int MaxCollectorResponseBytes = 64 * 1024 * 1024;
     private const int RequestTimeoutSeconds = 65;
     private const int ShutdownTimeoutSeconds = 8;
     private readonly Process process;
@@ -81,13 +83,22 @@ public sealed class CollectorClient : IAsyncDisposable
         CancellationToken cancellation = default)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
-        if (Volatile.Read(ref disconnected) is { } failure) throw new IOException(failure.Message, failure);
+        void ThrowIfDisconnected()
+        {
+            if (Volatile.Read(ref disconnected) is { } failure) throw new IOException(failure.Message, failure);
+        }
+        ThrowIfDisconnected();
         var id = Interlocked.Increment(ref nextId);
-        var request = arguments is null ? new Dictionary<string, JsonElement>() :
+        var request = arguments is null ? [] :
             JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
                 JsonSerializer.SerializeToUtf8Bytes(arguments))!;
         request["id"] = JsonSerializer.SerializeToElement(id);
         request["command"] = JsonSerializer.SerializeToElement(command);
+
+        // The collector rejects oversized lines before it can read the request identifier.
+        var line = JsonSerializer.Serialize(request);
+        if (Encoding.UTF8.GetByteCount(line) > MaxCollectorRequestBytes)
+            throw new IOException("Collector request is too large.");
         var completion = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);
         pending[id] = completion;
         using var timeout = new CancellationTokenSource(requestTimeout);
@@ -96,16 +107,16 @@ public sealed class CollectorClient : IAsyncDisposable
         var sent = false;
         try
         {
-            if (Volatile.Read(ref disconnected) is { } stopped) throw new IOException(stopped.Message, stopped);
+            ThrowIfDisconnected();
 
             // Bound the entire exchange, including queued requests and a collector that stops reading its pipe.
             await writeLock.WaitAsync(waiting.Token);
             writing = true;
-            if (Volatile.Read(ref disconnected) is { } failed) throw new IOException(failed.Message, failed);
+            ThrowIfDisconnected();
             try
             {
-                await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(request)).WaitAsync(timeout.Token);
-                await process.StandardInput.FlushAsync().WaitAsync(timeout.Token);
+                await process.StandardInput.WriteLineAsync(line).WaitAsync(timeout.Token);
+                await process.StandardInput.FlushAsync(CancellationToken.None).WaitAsync(timeout.Token);
             }
             catch (Exception error) when (error is IOException or InvalidOperationException)
             {
@@ -155,27 +166,44 @@ public sealed class CollectorClient : IAsyncDisposable
         return failure;
     }
 
+    private void DispatchResponse(ReadOnlyMemory<byte> line)
+    {
+        // Clone the result before the next read reuses the response buffer.
+        using var document = JsonDocument.Parse(line);
+        var root = document.RootElement;
+        if (!root.TryGetProperty("id", out var id) || !pending.TryGetValue(id.GetInt64(), out var completion)) return;
+        if (root.Flag("ok")) completion.TrySetResult(root.GetProperty("data").Clone());
+        else completion.TrySetException(new IOException(root.Text("error", "The operation failed.")));
+    }
+
     private async Task ReadResponses()
     {
         var failure = new IOException(DisconnectedMessage);
         try
         {
-            // Parse responses away from the dispatcher before handing completed requests back to the UI.
-            while (await process.StandardOutput.ReadLineAsync().ConfigureAwait(false) is { } line)
+            // Bound bytes before parsing, including lines split across reads or missing a terminator.
+            var stream = process.StandardOutput.BaseStream;
+            var chunk = new byte[16 * 1024];
+            using var line = new MemoryStream(chunk.Length);
+            while (true)
             {
-                using var document = JsonDocument.Parse(line);
-                var root = document.RootElement;
-                if (!root.TryGetProperty("id", out var id) || !pending.TryGetValue(id.GetInt64(), out var completion))
+                var count = await stream.ReadAsync(chunk).ConfigureAwait(false);
+                if (count == 0) break;
+                for (var start = 0; start < count;)
                 {
-                    continue;
-                }
-                if (root.Flag("ok"))
-                {
-                    completion.TrySetResult(root.GetProperty("data").Clone());
-                }
-                else
-                {
-                    completion.TrySetException(new IOException(root.Text("error", "The operation failed.")));
+                    var end = Array.IndexOf(chunk, (byte)'\n', start, count - start);
+                    var length = (end < 0 ? count : end) - start;
+                    if (line.Length + length > MaxCollectorResponseBytes + 1)
+                        throw new IOException("Collector response is too large.");
+                    line.Write(chunk, start, length);
+                    if (end < 0) break;
+                    var bytes = (int)line.Length;
+                    if (bytes > 0 && line.GetBuffer()[bytes - 1] == '\r') --bytes;
+                    if (bytes > MaxCollectorResponseBytes) throw new IOException("Collector response is too large.");
+                    DispatchResponse(line.GetBuffer().AsMemory(0, bytes));
+                    line.SetLength(0);
+                    if (line.Capacity > 4 * 1024 * 1024) line.Capacity = chunk.Length;
+                    start = end + 1;
                 }
             }
         }
@@ -216,28 +244,32 @@ public sealed class CollectorClient : IAsyncDisposable
 
 public static class JsonFields
 {
+    private static JsonElement Field(JsonElement item, string name) =>
+        item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) ? value : default;
+
     public static string Text(this JsonElement item, string name, string fallback = "") =>
-        item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) ?
-            value.ValueKind == JsonValueKind.String ? value.GetString() ?? fallback : value.ToString() : fallback;
+        Field(item, name) is { ValueKind: not JsonValueKind.Undefined } value ? value.ToString() : fallback;
     public static long Number(this JsonElement item, string name, long fallback = 0)
     {
-        if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty(name, out var value)) return fallback;
-        return value.ValueKind == JsonValueKind.Number ? value.TryGetInt64(out var number) ? number : fallback :
-            value.ValueKind == JsonValueKind.String && long.TryParse(value.GetString(), out number) ? number : fallback;
+        var value = Field(item, name);
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var number)) return number;
+        return value.ValueKind == JsonValueKind.String && long.TryParse(value.GetString(), out number) ?
+            number : fallback;
     }
     public static double Decimal(this JsonElement item, string name, double fallback = 0)
     {
-        if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty(name, out var value)) return fallback;
-        return value.ValueKind == JsonValueKind.Number ? value.TryGetDouble(out var number) ? number : fallback :
-            value.ValueKind == JsonValueKind.String && double.TryParse(value.GetString(),
-                System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture,
-                out number) ? number : fallback;
+        var value = Field(item, name);
+        if (value.ValueKind == JsonValueKind.Number && value.TryGetDouble(out var number)) return number;
+        return value.ValueKind == JsonValueKind.String && double.TryParse(value.GetString(),
+            System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture,
+            out number) ? number : fallback;
     }
-    public static bool Flag(this JsonElement item, string name) =>
-        item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) &&
-        (value.ValueKind == JsonValueKind.True || value.ValueKind == JsonValueKind.String &&
-            string.Equals(value.GetString(), "true", StringComparison.OrdinalIgnoreCase));
+    public static bool Flag(this JsonElement item, string name)
+    {
+        var value = Field(item, name);
+        return value.ValueKind == JsonValueKind.True || value.ValueKind == JsonValueKind.String &&
+            string.Equals(value.GetString(), "true", StringComparison.OrdinalIgnoreCase);
+    }
     public static JsonElement[] Items(this JsonElement item, string name) =>
-        item.ValueKind == JsonValueKind.Object && item.TryGetProperty(name, out var value) &&
-        value.ValueKind == JsonValueKind.Array ? value.EnumerateArray().ToArray() : [];
+        Field(item, name) is { ValueKind: JsonValueKind.Array } value ? value.EnumerateArray().ToArray() : [];
 }

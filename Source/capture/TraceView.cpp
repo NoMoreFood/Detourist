@@ -529,7 +529,7 @@ void TraceView::LoadApis()
     if (filters.empty()) return;
     auto count = Scalar("SELECT count(*) FROM apis");
     if (!count || *count == apiCount_) return;
-    apiCount_ = *count;
+    TraceReadBudget budget{128 * 1024 * 1024};
     auto matches = [](const Filter& filter, const std::string& module, const std::string& name, int category)
     {
         if (filter.category >= 0 && category != filter.category) return false;
@@ -555,6 +555,7 @@ void TraceView::LoadApis()
         Statement apis(database_.get(), sql.c_str());
         while (apis.Next())
         {
+            budget.Row(apis.value, 64 * filters.size(), {2, 3});
             auto target = static_cast<uint64_t>(sqlite3_column_int64(apis.value, 0));
             auto api = static_cast<uint32_t>(sqlite3_column_int64(apis.value, 1));
             auto module = Lower(ColumnUtf8(apis.value, 2));
@@ -569,6 +570,7 @@ void TraceView::LoadApis()
             }
         }
     }
+    apiCount_ = *count;
 }
 
 void TraceView::LoadModules()
@@ -775,8 +777,10 @@ void TraceView::Snapshot()
         "WHERE (c.ended IS NULL OR (c.flags & " + std::to_string(AsyncPending) +
         ")!=0) AND (c.flags & " + std::to_string(Continuation) + ")=0 AND +c.rowid<=?1").c_str());
     pending.Bind(bound_);
+    TraceReadBudget budget;
     while (pending.Next())
     {
+        budget.Take(sizeof(PendingCall));
         auto key = ColumnKey(pending.value, 1);
         auto duration = sqlite3_column_type(pending.value, 4) == SQLITE_NULL ? -1 :
             sqlite3_column_int64(pending.value, 4) - std::get<0>(key);
@@ -959,6 +963,7 @@ std::vector<CallRow> TraceView::Fetch(const std::vector<int64_t>& identifiers, b
     if (identifiers.empty()) return rows;
     ReadTransaction transaction(database_.get());
     rows.reserve(identifiers.size());
+    TraceReadBudget budget;
     Statement calls(database_.get(), (CallSelect(false, includeSummary, thread_ != 0,
         HasProcessIndex(database_.get()), markSql_) + "WHERE c.rowid=?1").c_str());
     sqlite3_bind_int(calls.value, 11, static_cast<int>(ApiCategory::Unclassified));
@@ -967,7 +972,7 @@ std::vector<CallRow> TraceView::Fetch(const std::vector<int64_t>& identifiers, b
         calls.Bind(identifier);
         if (calls.Next())
         {
-            rows.push_back(ReadCall(database_.get(), calls.value, false));
+            rows.push_back(ReadCall(database_.get(), calls.value, false, budget));
             ApplyPending(rows.back());
             ResolveCaller(modules_, rows.back());
         }
@@ -1008,7 +1013,8 @@ std::vector<CallRow> TraceView::Rows(uint64_t index, uint32_t limit, bool includ
     sqlite3_bind_int(calls.value, 11, static_cast<int>(ApiCategory::Unclassified));
     std::vector<CallRow> rows;
     rows.reserve(limit);
-    while (calls.Next()) rows.push_back(ReadCall(database_.get(), calls.value, false));
+    TraceReadBudget budget;
+    while (calls.Next()) rows.push_back(ReadCall(database_.get(), calls.value, false, budget));
     for (auto& row : rows)
     {
         ApplyPending(row);
@@ -1171,6 +1177,7 @@ bool TraceView::Summarize(uint32_t budgetMilliseconds, bool restart)
             }
             auto& totals = totals_[(static_cast<uint64_t>(sqlite3_column_int64(calls.value, 0)) << 32) |
                 static_cast<uint32_t>(sqlite3_column_int64(calls.value, 1))];
+            if (totals_.size() > 512 * 1024) throw std::runtime_error("Trace summary exceeds the read limit.");
             ++totals.calls;
             auto flags = snapshot ? snapshot->flags : static_cast<uint32_t>(sqlite3_column_int(calls.value, 2));
             totals.failed += (flags & Failed) != 0;
@@ -1202,6 +1209,7 @@ std::vector<ApiSummary> TraceView::Summary()
     // Calls from every process and runtime definition of one API are reported together.
     ReadTransaction transaction(database_.get());
     std::map<std::pair<std::string, std::string>, ApiSummary> merged;
+    TraceReadBudget budget;
     Statement identity(database_.get(), "SELECT COALESCE(d.module,a.module,''),COALESCE(d.name,a.name,'Unknown API'),"
         "COALESCE(d.category,a.category,?3) FROM (SELECT 1) LEFT JOIN apis a ON a.target=0 AND a.id=?2 "
         "LEFT JOIN apis d ON d.target=?1 AND d.id=?2");
@@ -1211,6 +1219,7 @@ std::vector<ApiSummary> TraceView::Summary()
         identity.Bind(static_cast<int64_t>(key >> 32), static_cast<int64_t>(key & 0xFFFFFFFF));
         if (identity.Next())
         {
+            budget.Row(identity.value, 384, {0, 1});
             auto module = ColumnUtf8(identity.value, 0);
             auto name = ColumnUtf8(identity.value, 1);
             auto& entry = merged[{module, name}];
@@ -1320,8 +1329,11 @@ TracePage TraceView::Metadata(uint64_t knownThreads)
         auto& rows = page.traceThreads.emplace();
         Statement threads(database_.get(), "SELECT target,tid FROM threads ORDER BY tid,target");
         while (threads.Next())
+        {
+            page.budget.Take(192);
             rows.push_back({sqlite3_column_int64(threads.value, 0),
                 static_cast<uint32_t>(sqlite3_column_int64(threads.value, 1))});
+        }
     }
 
     // Saved traces identify skipped children by the diagnostic's recorded PID prefix.
@@ -1329,6 +1341,7 @@ TracePage TraceView::Metadata(uint64_t knownThreads)
         "FROM diagnostics ORDER BY timestamp,rowid");
     while (diagnostics.Next())
     {
+        page.budget.Row(diagnostics.value, 256, {1});
         page.diagnostics.push_back({sqlite3_column_int64(diagnostics.value, 0), ColumnUtf8(diagnostics.value, 1)});
         if (sqlite3_column_int(diagnostics.value, 2)) ++page.skippedChildren;
     }

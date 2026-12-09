@@ -37,15 +37,16 @@ constexpr uint64_t DefaultQueryTimeoutMs = 30000;
 constexpr size_t MaxPendingQueries = 64;
 constexpr size_t MaxPendingQueryBytes = 8 * 1024 * 1024;
 constexpr size_t MaxCollectorRequestBytes = 2 * 1024 * 1024;
+constexpr size_t MaxCollectorResponseBytes = 64 * 1024 * 1024;
 constexpr size_t SummaryPreviewChars = 64;
 
-bool IsViewCommand(const std::string& command)
+static bool IsViewCommand(const std::string& command)
 {
     return command == "view" || command == "rows" || command == "locate" || command == "release" || command == "seek" ||
         command == "mark" || command == "summary" || command == "timeline";
 }
 
-int32_t ParseCategory(const Json& request)
+static int32_t ParseCategory(const Json& request)
 {
     auto category = request.value("category", int64_t{-1});
     if (category < -1 || category >= static_cast<int64_t>(ApiCategory::Count))
@@ -94,10 +95,28 @@ Json ProcessList()
     return processes;
 }
 
-bool BreakableApi(int64_t api)
+static bool BreakableApi(int64_t api)
 {
     return api == -1 || (api >= 0 && api < static_cast<int64_t>(Api::Count)) ||
         (api >= InterfaceApiStart && api <= INT32_MAX);
+}
+
+static std::pair<int32_t, int32_t> ParseApiBreaks(const Json& request)
+{
+    auto entry = request.value("entryApi", int64_t{-1});
+    auto exit = request.value("exitApi", int64_t{-1});
+    if (!BreakableApi(entry) || !BreakableApi(exit))
+        throw std::runtime_error("Select a native API from the catalog or captured calls.");
+    return {static_cast<int32_t>(entry), static_cast<int32_t>(exit)};
+}
+
+static void CheckBreakpoint(const Json& request, const SessionStatus& status)
+{
+    const auto& event = status.stoppedCall;
+    if (!status.breakpoint || Number(request, "callId", event.callId) != event.callId ||
+        Number(request, "pid", event.processId) != event.processId ||
+        Number(request, "tid", event.threadId) != event.threadId)
+        throw std::runtime_error("The selected API breakpoint is no longer active.");
 }
 
 Json Arguments(uint32_t count, const uint64_t* values)
@@ -107,7 +126,7 @@ Json Arguments(uint32_t count, const uint64_t* values)
     return result;
 }
 
-Json RpcDescription(const RpcCallInfo& info)
+static Json RpcDescription(const RpcCallInfo& info)
 {
     if (info.parameterCount > std::size(info.parameters) || info.argumentCount > MaximumArguments ||
         info.prefix > info.argumentCount) throw std::runtime_error("Invalid RPC descriptor.");
@@ -279,7 +298,7 @@ Json Snapshots(const std::vector<std::byte>& payload)
     return result;
 }
 
-std::string CallState(uint32_t flags, int64_t duration)
+static std::string CallState(uint32_t flags, int64_t duration)
 {
     if (flags & Unwound) return "Unwound";
     if (flags & Skipped) return "Skipped";
@@ -307,7 +326,7 @@ std::string Timestamp(int64_t clock, const TracePage& page)
     return text;
 }
 
-std::string CallSummary(const CallRow& call)
+static std::string CallSummary(const CallRow& call)
 {
     // Summaries use bounded prefixes of recorded values; no target memory or catalog queries are required.
     constexpr uint32_t count = MaximumArguments;
@@ -453,7 +472,7 @@ Json Row(const CallRow& call, const TracePage& page, bool includeSummary = false
     return result;
 }
 
-Json Targets(const TracePage& page)
+static void AddTraceMetadata(Json& result, const TracePage& page)
 {
     auto targets = Json::array();
     for (const auto& target : page.targets)
@@ -480,7 +499,11 @@ Json Targets(const TracePage& page)
             {"moduleRefreshError", target.moduleRefreshError}, {"instructionState", target.instructionState},
             {"installedExports", target.installedExports}});
     }
-    return targets;
+    result["targets"] = std::move(targets);
+    result["frequency"] = page.frequency;
+    result["startClock"] = page.startClock;
+    result["startUtc"] = page.startUtc;
+    result["totalCalls"] = page.totalCalls;
 }
 
 class Collector
@@ -584,6 +607,10 @@ Json Collector::View(const std::string& command, const Json& request)
     auto found = views_.find(id);
     if (found == views_.end()) throw std::runtime_error("The call view is no longer available.");
     auto& view = *found->second;
+    auto budget = [&](uint64_t fallback = DefaultSliceBudgetMs)
+    {
+        return static_cast<uint32_t>(Number(request, "budget", fallback, MaxSliceBudgetMs));
+    };
     auto reply = [&](Json result)
     {
         result["view"] = id;
@@ -624,9 +651,7 @@ Json Collector::View(const std::string& command, const Json& request)
         if (command == "summary")
         {
             // Totals are returned once every recorded call has been visited.
-            bool complete = view.Summarize(
-                static_cast<uint32_t>(Number(request, "budget", DefaultSliceBudgetMs, MaxSliceBudgetMs)),
-                request.value("restart", false));
+            bool complete = view.Summarize(budget(), request.value("restart", false));
             Json result{{"complete", complete}, {"progress", view.SummaryProgress()}};
             if (!complete) return reply(std::move(result));
             auto frequency = static_cast<double>(view.Trace().frequency);
@@ -643,15 +668,13 @@ Json Collector::View(const std::string& command, const Json& request)
         {
             auto density = view.Timeline(
                 static_cast<uint32_t>(Number(request, "buckets", DefaultTimelineBuckets, MaxTimelineBuckets)),
-                static_cast<uint32_t>(Number(request, "budget", DefaultTimelineBudgetMs, MaxSliceBudgetMs)));
+                budget(DefaultTimelineBudgetMs));
             return reply({{"begin", density.begin}, {"end", density.end}, {"calls", density.calls},
                 {"failures", density.failures}});
         }
 
         // Indexing continues in bounded slices; a complete view instead picks up calls recorded since.
-        bool changed = request.value("advance", true) && view.Advance(
-            static_cast<uint32_t>(Number(request, "budget", DefaultSliceBudgetMs, MaxSliceBudgetMs)),
-            request.value("extend", true));
+        bool changed = request.value("advance", true) && view.Advance(budget(), request.value("extend", true));
         Json result{{"view", id}, {"count", view.Count()}, {"complete", view.Complete()},
             {"scanned", view.Scanned()}, {"changed", changed}, {"changedFrom", view.ChangedFrom()},
             {"stale", view.Stale()}};
@@ -668,12 +691,10 @@ Json Collector::View(const std::string& command, const Json& request)
             auto diagnostics = Json::array();
             for (const auto& diagnostic : page.diagnostics)
                 diagnostics.push_back({{"target", diagnostic.target}, {"message", diagnostic.message}});
-            result["targets"] = Targets(page);
+            AddTraceMetadata(result, page);
             result["diagnostics"] = std::move(diagnostics);
-            result.update({
-                {"frequency", page.frequency}, {"startClock", page.startClock}, {"startUtc", page.startUtc},
-                {"totalCalls", page.totalCalls}, {"modules", view.ModuleCount()},
-                {"skippedChildren", page.skippedChildren}});
+            result["modules"] = view.ModuleCount();
+            result["skippedChildren"] = page.skippedChildren;
         }
         return reply(std::move(result));
     }
@@ -800,12 +821,7 @@ Json Collector::Dispatch(const Json& request)
         }
         options.entryBreaks = Number(request, "entryMask") & AllApis;
         options.exitBreaks = Number(request, "exitMask") & AllApis;
-        auto entry = request.value("entryApi", int64_t{-1});
-        auto exit = request.value("exitApi", int64_t{-1});
-        if (!BreakableApi(entry) || !BreakableApi(exit))
-            throw std::runtime_error("Select a native API from the catalog or captured calls.");
-        options.entryApi = static_cast<int32_t>(entry);
-        options.exitApi = static_cast<int32_t>(exit);
+        std::tie(options.entryApi, options.exitApi) = ParseApiBreaks(request);
         options.followChildren = request.value("followChildren", true);
         options.instructionEngine = request.value("instructionEngine", false);
         options.rawPointerProbes = request.value("rawPointerProbes", false);
@@ -850,11 +866,8 @@ Json Collector::Dispatch(const Json& request)
     }
     if (command == "breakApi")
     {
-        auto entry = request.value("entryApi", int64_t{-1});
-        auto exit = request.value("exitApi", int64_t{-1});
-        if (!BreakableApi(entry) || !BreakableApi(exit))
-            throw std::runtime_error("Select a native API from the catalog or captured calls.");
-        Active().SetApiBreaks(static_cast<int32_t>(entry), static_cast<int32_t>(exit));
+        auto [entry, exit] = ParseApiBreaks(request);
+        Active().SetApiBreaks(entry, exit);
         return Json::object();
     }
     if (command == "continue")
@@ -862,11 +875,8 @@ Json Collector::Dispatch(const Json& request)
         auto& session = Active();
         auto status = session.Status();
         if (!status.breakpoint) throw std::runtime_error("No API breakpoint is active.");
+        CheckBreakpoint(request, status);
         auto event = status.stoppedCall;
-        if (Number(request, "callId", event.callId) != event.callId ||
-            Number(request, "pid", event.processId) != event.processId ||
-            Number(request, "tid", event.threadId) != event.threadId)
-            throw std::runtime_error("The selected API breakpoint is no longer active.");
         if (auto arguments = request.find("arguments"); arguments != request.end())
         {
             auto argumentCount = IsDynamicApi(event.api) ? status.stoppedDefinition.argumentCount :
@@ -892,10 +902,7 @@ Json Collector::Dispatch(const Json& request)
         // Bind debugger memory operations to the inspected call rather than a subsequent breakpoint.
         auto& session = Active();
         auto status = session.Status();
-        if (!status.breakpoint || Number(request, "callId", status.stoppedCall.callId) != status.stoppedCall.callId ||
-            Number(request, "pid", status.stoppedCall.processId) != status.stoppedCall.processId ||
-            Number(request, "tid", status.stoppedCall.threadId) != status.stoppedCall.threadId)
-            throw std::runtime_error("The selected API breakpoint is no longer active.");
+        CheckBreakpoint(request, status);
         if (command == "readMemory")
         {
             auto length = Number(request, "length", session.BufferLimit(), session.BufferLimit());
@@ -1002,9 +1009,9 @@ Json Collector::Dispatch(const Json& request)
         }
         auto calls = Json::array();
         for (const auto& call : page.calls) calls.push_back(Row(call, page, query.includeSummary));
-        return {{"calls", std::move(calls)}, {"targets", Targets(page)}, {"threads", page.threads},
-            {"frequency", page.frequency}, {"startClock", page.startClock}, {"startUtc", page.startUtc},
-            {"totalCalls", page.totalCalls}};
+        Json result{{"calls", std::move(calls)}, {"threads", page.threads}};
+        AddTraceMetadata(result, page);
+        return result;
     }
     if (IsViewCommand(command))
     {
@@ -1023,6 +1030,20 @@ Json Collector::Dispatch(const Json& request)
 }
 
 // Control requests stay on the input thread; one query owner serializes views and their SQLite connections.
+// Limit escaped JSON before writing any part of a response to the shared output stream.
+class ResponseBuffer final : public nlohmann::detail::output_adapter_protocol<char>
+{
+public:
+    std::string line;
+    void write_character(char value) override { write_characters(&value, 1); }
+    void write_characters(const char* data, size_t length) override
+    {
+        if (length > MaxCollectorResponseBytes - line.size())
+            throw std::length_error("Collector response is too large. Narrow the query.");
+        line.append(data, length);
+    }
+};
+
 class QueryQueue
 {
 public:
@@ -1073,10 +1094,19 @@ public:
     static void Respond(const Json& response)
     {
         // Formatting can be expensive, but only writing a complete response holds the output lock.
-        auto line = response.dump(-1, ' ', false, Json::error_handler_t::replace);
+        auto buffer = std::make_shared<ResponseBuffer>();
+        try
+        {
+            nlohmann::detail::serializer<Json> writer(buffer, ' ', Json::error_handler_t::replace);
+            writer.dump(response, false, false, 0);
+        }
+        catch (const std::length_error& error)
+        {
+            buffer->line = Json{{"id", response.at("id")}, {"ok", false}, {"error", error.what()}}.dump();
+        }
         static std::mutex output;
         std::lock_guard lock(output);
-        std::cout << line << '\n' << std::flush;
+        std::cout << buffer->line << '\n' << std::flush;
     }
 private:
     struct Job

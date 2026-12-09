@@ -958,12 +958,26 @@ std::string ColumnUtf8(sqlite3_stmt* statement, int column)
     return value ? reinterpret_cast<const char*>(value) : "";
 }
 
+void TraceReadBudget::Row(sqlite3_stmt* statement, size_t overhead, std::initializer_list<int> text)
+{
+    // Count the row and UTF-8 text before copying or expanding it into native strings and JSON.
+    Take(overhead);
+    for (auto column : text)
+    {
+        auto bytes = sqlite3_column_bytes(statement, column);
+        if (bytes > 1024 * 1024) throw std::runtime_error("Trace text exceeds the read limit.");
+        Take(static_cast<size_t>(bytes) * 2);
+    }
+}
+
 static SqliteConnection OpenTraceReadOnly(const std::wstring& path)
 {
     sqlite3* raw = nullptr;
     auto result = sqlite3_open_v2(Utf8(path).c_str(), &raw, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nullptr);
     SqliteConnection database(raw, sqlite3_close);
     SqlCheck(result, raw);
+    // Leave room for both snapshots of a maximum-sized call while bounding individual SQLite allocations.
+    sqlite3_limit(raw, SQLITE_LIMIT_LENGTH, 32 * 1024 * 1024);
     sqlite3_busy_timeout(raw, TraceReadBusyTimeoutMs);
     return database;
 }
@@ -1035,6 +1049,8 @@ void ReadTargets(sqlite3* raw, TracePage& page)
         "FROM targets t LEFT JOIN coverage c ON c.target=t.id "
         "ORDER BY t.id");
     while (targets.Next())
+    {
+        page.budget.Row(targets.value, 2048, {2, 3, 8});
         page.targets.push_back({sqlite3_column_int64(targets.value, 0),
             static_cast<uint32_t>(sqlite3_column_int64(targets.value, 1)), ColumnText(targets.value, 2),
             ColumnText(targets.value, 3), static_cast<uint32_t>(sqlite3_column_int(targets.value, 4)),
@@ -1050,12 +1066,15 @@ void ReadTargets(sqlite3* raw, TracePage& page)
             static_cast<uint32_t>(sqlite3_column_int(targets.value, 15)),
             static_cast<uint32_t>(sqlite3_column_int(targets.value, 16)),
             static_cast<uint32_t>(sqlite3_column_int(targets.value, 17))});
+        page.budget.Take(64 * std::ranges::count(page.targets.back().unknownExports, ','));
+    }
 }
 
 // Image lifetimes are ordered by target, base address and loader generation.
 std::vector<ModuleRow> ReadModules(sqlite3* raw)
 {
     std::vector<ModuleRow> modules;
+    TraceReadBudget budget{128 * 1024 * 1024};
     Statement rows(raw, "SELECT target,base,size,path,epoch,loaded,identity FROM modules ORDER BY target,base,epoch");
     while (rows.Next())
     {
@@ -1066,6 +1085,7 @@ std::vector<ModuleRow> ReadModules(sqlite3* raw)
             modules.back().lastEpoch = std::min(modules.back().lastEpoch, epoch);
         if (sqlite3_column_int(rows.value, 5))
         {
+            budget.Row(rows.value, sizeof(ModuleRow), {3});
             modules.push_back({target, base, static_cast<uint64_t>(sqlite3_column_int64(rows.value, 2)),
                 ColumnUtf8(rows.value, 3), epoch});
             if (sqlite3_column_bytes(rows.value, 6) != sizeof(ModuleIdentity))
@@ -1178,8 +1198,9 @@ std::string CallSelect(bool payload, bool summary, bool threadDelta, bool proces
     return sql;
 }
 
-CallRow ReadCall(sqlite3* raw, sqlite3_stmt* calls, bool payload)
+CallRow ReadCall(sqlite3* raw, sqlite3_stmt* calls, bool payload, TraceReadBudget& budget)
 {
+    budget.Row(calls, sizeof(CallRow), {15, 16, 17});
     CallRow row;
     row.target = sqlite3_column_int64(calls, 0);
     row.id = sqlite3_column_int64(calls, 1);
@@ -1227,6 +1248,7 @@ CallRow ReadCall(sqlite3* raw, sqlite3_stmt* calls, bool payload)
         if (size > static_cast<int>((MaximumBufferLimit + sizeof(Value)) * 2 * MaximumArguments +
             MaximumStack * sizeof(uint64_t))) throw std::runtime_error("Invalid payload size.");
         auto& output = column == 11 ? row.input : row.output;
+        budget.Take(size);
         if (size) output.assign(bytes, bytes + size);
     }
     row.delta = sqlite3_column_int64(calls, 13);
@@ -1258,7 +1280,11 @@ CallRow ReadCall(sqlite3* raw, sqlite3_stmt* calls, bool payload)
     {
         Statement layout(raw, "SELECT layout FROM api_layouts WHERE target=? AND api=?");
         layout.Bind(row.target, static_cast<uint32_t>(row.api));
-        if (layout.Next()) row.layout = ColumnUtf8(layout.value, 0);
+        if (layout.Next())
+        {
+            budget.Take(sqlite3_column_bytes(layout.value, 0));
+            row.layout = ColumnUtf8(layout.value, 0);
+        }
     }
     return row;
 }
@@ -1276,7 +1302,10 @@ TracePage TraceStore::ReadPage(const std::wstring& path, const Query& query)
         Statement threads(raw, "SELECT tid FROM threads WHERE target=? ORDER BY tid");
         threads.Bind(query.target);
         while (threads.Next())
+        {
+            page.budget.Take(32);
             page.threads.push_back(static_cast<uint32_t>(sqlite3_column_int64(threads.value, 0)));
+        }
     }
     auto sql = CallSelect(query.includePayload, query.includeSummary, query.thread != 0, processIndexed) + "WHERE 1=1 ";
     if (query.target)
@@ -1327,7 +1356,7 @@ TracePage TraceStore::ReadPage(const std::wstring& path, const Query& query)
     sqlite3_bind_int(calls.value, 4, static_cast<int>(std::min(query.limit, Query::MaxLimit)));
     sqlite3_bind_int64(calls.value, 5, query.offset);
     while (calls.Next())
-        page.calls.push_back(ReadCall(raw, calls.value, query.includePayload));
+        page.calls.push_back(ReadCall(raw, calls.value, query.includePayload, page.budget));
     if (query.callId)
     {
         // List rows need the immediate caller. Only an inspected call displays the saved frames.

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <future>
+#include <initializer_list>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -177,8 +178,21 @@ struct Query
     bool includeMetadata = true;
 };
 
+// Bound each materialized result independently of the number of calls in the trace.
+struct TraceReadBudget
+{
+    size_t remaining = 32 * 1024 * 1024;
+    void Take(size_t bytes)
+    {
+        if (bytes > remaining) throw std::runtime_error("Trace data exceeds the read limit.");
+        remaining -= bytes;
+    }
+    void Row(sqlite3_stmt* statement, size_t overhead, std::initializer_list<int> text);
+};
+
 struct TracePage
 {
+    TraceReadBudget budget;
     std::vector<CallRow> calls;
     std::vector<TargetRow> targets;
     std::vector<uint32_t> threads;
@@ -353,7 +367,7 @@ const ModuleRow* CallerModule(const std::vector<ModuleRow>& modules, int64_t tar
 [[nodiscard]] bool HasProcessIndex(sqlite3* raw);
 std::string CallSelect(bool payload, bool summary, bool threadDelta, bool processIndexed = true,
     const std::string& marks = "0");
-CallRow ReadCall(sqlite3* raw, sqlite3_stmt* calls, bool payload);
+CallRow ReadCall(sqlite3* raw, sqlite3_stmt* calls, bool payload, TraceReadBudget& budget);
 
 enum class ViewOrder { Oldest, Newest, Slowest };
 

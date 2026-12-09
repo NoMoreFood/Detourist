@@ -112,6 +112,13 @@ public static partial class Program
 
     private static async Task CollectorFailures()
     {
+        // An oversized filter must fail promptly without disconnecting unrelated requests.
+        await using (var client = new CollectorClient())
+        {
+            await ConnectionFailure(client.Send("view", new { filter = new string('x', 2 * 1024 * 1024) }));
+            await client.Send("status");
+        }
+
         // Stop a real collector at each transport stage and require every pending caller to finish safely.
         foreach (var scenario in new[] { "response", "pipe", "queue", "shutdown" })
         {
@@ -150,7 +157,7 @@ public static partial class Program
                     queued = true;
                 }
                 var first = client.Send("status", scenario is "pipe" or "shutdown" ?
-                    new { padding = new string('x', 2 * 1024 * 1024) } : null);
+                    new { padding = new string('x', 1024 * 1024) } : null);
                 var second = client.Send("status");
                 if (scenario == "shutdown")
                     await client.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(12));

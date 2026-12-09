@@ -1042,6 +1042,22 @@ def check_nested_views(collector_path, target_path):
                     error = collector.call('view', expected=False, database=str(crafted))
                     assert 'unsafe use of' in error, (expression, error)
                     assert collector.call('status')['finished']
+                # Oversized trace metadata fails one request without disconnecting the live collector.
+                for index, sql in enumerate((
+                        "UPDATE targets SET image=zeroblob(1048577)",
+                        "INSERT INTO diagnostics VALUES(1,0,zeroblob(1048577))",
+                        "WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x<17) "
+                        "INSERT INTO diagnostics SELECT 1,x,zeroblob(1048576) FROM n",
+                        "WITH RECURSIVE n(x) AS (VALUES(2) UNION ALL SELECT x+1 FROM n WHERE x<180000) "
+                        "INSERT INTO threads SELECT 1,x FROM n")):
+                    oversized = Path(temporary) / f'oversized-{index}.db'
+                    with open_trace(oversized) as large:
+                        connection.backup(large)
+                        large.execute(sql)
+                        large.commit()
+                    error = collector.call('view', expected=False, database=str(oversized))
+                    assert 'read limit' in error, (index, error)
+                    assert collector.call('status')['finished']
                 views = {}
                 for order in ('oldest', 'newest'):
                     for text in ('under:1.1', '-under:1.1', 'parent:1.1'):
