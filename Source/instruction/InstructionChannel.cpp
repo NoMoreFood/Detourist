@@ -73,7 +73,7 @@ Slot* InstructionChannel::Acquire()
         timeout.QuadPart = NtRelativeMilliseconds(10);
         NtWaitForSingleObject(space, FALSE, &timeout);
         return true;
-    });
+    }, [this](uint32_t index) { return PoolSlot(header, index - 1); });
 }
 
 void InstructionChannel::Publish(Slot* slot)

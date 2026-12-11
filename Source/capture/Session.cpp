@@ -387,11 +387,21 @@ void Session::Continue(const Event& editedCall, bool skip)
     resumeRequested_ = true;
 }
 
+HANDLE Session::StoppedProcess() const
+{
+    // The caller holds the session lock through the memory operation and any target retirement.
+    if (!status_.breakpoint || resumeRequested_) return nullptr;
+    for (const auto& target : targets_)
+        if (target->id == status_.stoppedTarget) return target->process.get();
+    return nullptr;
+}
+
 bool Session::WriteMemory(uint64_t address, const void* bytes, size_t length, std::wstring& error)
 {
     // Keep the process suspended until the debugger's memory operation completes.
     std::lock_guard lock(mutex_);
-    if (!status_.breakpoint || resumeRequested_)
+    auto process = StoppedProcess();
+    if (!process)
     {
         error = L"The process must be stopped at an API breakpoint.";
         return false;
@@ -401,9 +411,8 @@ bool Session::WriteMemory(uint64_t address, const void* bytes, size_t length, st
         error = L"Memory data exceeds the configured buffer limit.";
         return false;
     }
-    Handle process(OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_OPERATION, FALSE, status_.stoppedCall.processId));
     SIZE_T written = 0;
-    if (!process || !WriteProcessMemory(process.get(), reinterpret_cast<void*>(address), bytes, length, &written) ||
+    if (!WriteProcessMemory(process, reinterpret_cast<void*>(address), bytes, length, &written) ||
         written != length)
     {
         error = ErrorText(GetLastError());
@@ -416,16 +425,15 @@ bool Session::ReadMemory(uint64_t address, size_t length, std::vector<uint8_t>& 
 {
     // Live inspection shares the capture limit and cannot race a breakpoint resume.
     std::lock_guard lock(mutex_);
-    if (!status_.breakpoint || resumeRequested_ || !length || length > options_.bufferLimit)
+    auto process = StoppedProcess();
+    if (!process || !length || length > options_.bufferLimit)
     {
         error = L"Stop at an API breakpoint and select a length within the configured buffer limit.";
         return false;
     }
-    Handle process(OpenProcess(PROCESS_VM_READ, FALSE, status_.stoppedCall.processId));
     bytes.resize(length);
     SIZE_T read = 0;
-    if (!process || (!ReadProcessMemory(process.get(), reinterpret_cast<const void*>(address), bytes.data(),
-        length, &read) && !read))
+    if (!ReadProcessMemory(process, reinterpret_cast<const void*>(address), bytes.data(), length, &read) && !read)
     {
         bytes.clear();
         error = ErrorText(GetLastError());
@@ -458,6 +466,8 @@ void BootstrapTarget(DWORD pid, DWORD primaryThreadId, bool initializeLoader, [[
         Handle primaryThread(primaryThreadId ? OpenThread(THREAD_SUSPEND_RESUME | THREAD_SET_CONTEXT | THREAD_GET_CONTEXT |
             THREAD_QUERY_INFORMATION | SYNCHRONIZE, FALSE, primaryThreadId) : nullptr);
         if (primaryThreadId) Check(static_cast<bool>(primaryThread), "Open child startup thread");
+        if (primaryThread && GetProcessIdOfThread(primaryThread.get()) != pid)
+            throw std::runtime_error("The startup thread does not belong to the child process.");
         if (initializeLoader)
             InitializeLoader(process.get(), pid, primaryThread.get(), cancellation, header, releaseEvent.get(), progress);
         if (cancellation && WaitForSingleObject(cancellation, 0) == WAIT_OBJECT_0)
@@ -625,9 +635,11 @@ std::unique_ptr<Session::Target> Session::PrepareTarget(DWORD pid, int64_t paren
     };
     auto target = std::make_unique<Target>();
     target->pid = pid;
+    GetSystemTimeAsFileTime(&target->captureStart);
     target->probeManaged = !profilerLaunch_;
     target->process.reset(OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ | PROCESS_VM_WRITE |
-        PROCESS_VM_OPERATION | PROCESS_CREATE_THREAD | SYNCHRONIZE, FALSE, pid));
+        PROCESS_VM_OPERATION | PROCESS_CREATE_THREAD | SYNCHRONIZE |
+        (options_.followChildren ? PROCESS_DUP_HANDLE : 0), FALSE, pid));
     Check(static_cast<bool>(target->process), "Open target process");
     const auto machine = ProcessMachine(target->process.get());
     Check(machine != IMAGE_FILE_MACHINE_UNKNOWN, "Inspect target architecture");
@@ -966,8 +978,7 @@ void Session::PumpDebugger()
         {
             {
                 std::lock_guard lock(mutex_);
-                if (!stop_ && (editedCall_.processId != target->pid ||
-                    editedCall_.callId != header->breakpoint.event.callId)) continue;
+                if (!stop_ && status_.stoppedTarget != target->id) continue;
                 if (!stop_)
                 {
                     header->breakpoint.event = editedCall_;
@@ -983,8 +994,20 @@ void Session::PumpDebugger()
         if (!target->breakpointSuspension && !stop_ && header->breakpoint.waiting &&
             WaitForSingleObject(target->transport.BreakEvent(), 0) == WAIT_OBJECT_0)
         {
+            // Snapshot the event once and verify its origin before suspending or offering debugger actions.
+            auto& event = target->breakpointEvent;
+            event = header->breakpoint.event;
+            target->leaving = header->breakpoint.phase == static_cast<LONG>(BreakpointPhase::Leave);
+            Handle thread(OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, event.threadId));
+            if (event.processId != target->pid || !thread || GetProcessIdOfThread(thread.get()) != target->pid)
+            {
+                store_->Diagnostic(target->id, L"The breakpoint does not belong to the captured process.");
+                SetEvent(target->transport.ResumeEvent());
+                continue;
+            }
+
             // Drain the definition before suspending other producers or presenting a dynamic breakpoint.
-            if (!store_->HasDefinition(target->id, header->breakpoint.event.api))
+            if (!store_->HasDefinition(target->id, event.api))
             {
                 SetEvent(target->transport.BreakEvent());
                 continue;
@@ -1005,12 +1028,11 @@ void Session::PumpDebugger()
     for (const auto& target : targets_)
     {
         if (!target->breakpointSuspension) continue;
-        auto header = target->transport.Header();
         status_.breakpoint = true;
-        status_.stoppedCall = header->breakpoint.event;
+        status_.stoppedCall = target->breakpointEvent;
         status_.stoppedTarget = target->id;
         status_.stoppedPointerSize = target->pointerSize;
-        status_.leaving = header->breakpoint.phase == static_cast<LONG>(BreakpointPhase::Leave);
+        status_.leaving = target->leaving;
         const auto definition = TraceStore::ReadApi(databasePath_, target->pid, status_.stoppedCall.api,
             status_.stoppedDefinition);
         status_.message = L"Paused at " + Wide(definition.name);
@@ -1129,6 +1151,40 @@ static std::vector<wchar_t> ProfilingEnvironment(const std::wstring& classId)
     }
     environment.push_back(0);
     return environment;
+}
+
+static std::pair<Handle, Handle> VerifyChild(HANDLE parent, const FILETIME& captureStart, DWORD pid, DWORD tid,
+    uint64_t processHandle, uint64_t threadHandle)
+{
+    // Pin both objects using the creating process's handles, without granting additional access.
+    auto duplicate = [parent](uint64_t value)
+    {
+        HANDLE local = nullptr;
+        if (!value || value > INT32_MAX || !DuplicateHandle(parent, reinterpret_cast<HANDLE>(uintptr_t(value)),
+            GetCurrentProcess(), &local, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            throw std::runtime_error("Cannot verify child creation handles.");
+        return Handle(local);
+    };
+    auto process = duplicate(processHandle);
+    auto thread = duplicate(threadHandle);
+    FILETIME created, exit, kernel, user;
+    if (!pid || !tid || GetProcessId(process.get()) != pid || GetThreadId(thread.get()) != tid ||
+        GetProcessIdOfThread(thread.get()) != pid || !GetProcessTimes(process.get(), &created, &exit, &kernel, &user) ||
+        CompareFileTime(&created, &captureStart) < 0)
+        throw std::runtime_error("The child process or startup thread does not match its creation request.");
+
+    // A handle to an unrelated process is insufficient even if the reporting target can query it.
+    Handle snapshot(CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0));
+    PROCESSENTRY32W entry{sizeof(entry)};
+    if (snapshot && Process32FirstW(snapshot.get(), &entry))
+    {
+        do
+        {
+            if (entry.th32ProcessID == pid && entry.th32ParentProcessID == GetProcessId(parent))
+                return {std::move(process), std::move(thread)};
+        } while (Process32NextW(snapshot.get(), &entry));
+    }
+    throw std::runtime_error("The process is not a child of the reporting target.");
 }
 
 void Session::Run(uint32_t attachPid, std::wstring executable, std::wstring arguments)
@@ -1269,18 +1325,23 @@ void Session::Run(uint32_t attachPid, std::wstring executable, std::wstring argu
                         static_cast<LONG>(ChildRequestState::Attaching),
                         static_cast<LONG>(ChildRequestState::Pending)) != static_cast<LONG>(ChildRequestState::Pending))
                         continue;
+                    const auto pid = child.processId, tid = child.threadId;
                     try
                     {
+                        if (!options_.followChildren) throw std::runtime_error("Child capture is disabled.");
                         if (!stop_ && targets_.size() + attachments_.size() < MAXIMUM_WAIT_OBJECTS)
                         {
-                            auto pid = child.processId, tid = child.threadId;
+                            auto identity = VerifyChild(target.process.get(), target.captureStart, pid, tid,
+                                child.processHandle, child.threadHandle);
                             auto parent = target.id;
                             bool suspended = child.suspended != 0;
                             auto progress = std::make_shared<std::atomic<LONG>>(
                                 static_cast<LONG>(AttachmentProgress::Starting));
                             attachments_.push_back({&child, parent, pid, progress, std::async(std::launch::async,
-                                [this, pid, tid, parent, suspended, progress]
+                                [this, pid, tid, parent, suspended, progress, identity = std::move(identity)]
                                 {
+                                    // Hold the verified identities through asynchronous preparation.
+                                    static_cast<void>(identity);
                                     return PrepareTarget(pid, parent, true, tid, suspended, progress);
                                 })});
                             preparingChild = true;
@@ -1291,7 +1352,7 @@ void Session::Run(uint32_t attachPid, std::wstring executable, std::wstring argu
                     catch (const std::exception& error)
                     {
                         child.error = ERROR_NOT_SUPPORTED;
-                        RecordSkippedChild(target.id, child.processId, Wide(error.what()));
+                        RecordSkippedChild(target.id, pid, Wide(error.what()));
                     }
                     if (InterlockedCompareExchange(&child.state,
                         static_cast<LONG>(ChildRequestState::Complete),

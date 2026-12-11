@@ -11,7 +11,7 @@ namespace Detourist
 #pragma warning(push)
 #pragma warning(disable: 4995)
 constexpr uint32_t ProtocolMagic = 0x52555444;
-constexpr uint32_t ProtocolVersion = 31;
+constexpr uint32_t ProtocolVersion = 32;
 constexpr uint32_t InlineSlotPayloadBytes = 3712;
 constexpr uint32_t MaximumTransportCapacity = 2048;
 constexpr uint32_t MaximumStack = 48;
@@ -369,6 +369,8 @@ struct ChildRequest
     DWORD threadId;
     DWORD error;
     uint32_t suspended;
+    uint64_t processHandle;
+    uint64_t threadHandle;
 };
 
 // Creation APIs gate the child's initial thread through their creation flags and report it in process information.
@@ -547,6 +549,13 @@ template<class Character>
     }
     return !text.empty();
 }
+
+// Each reader keeps its own validated layout, independent of producer updates to the mapping.
+struct PoolLayout
+{
+    uint32_t capacity, stride, payloadCapacity, inlinePayloadCapacity;
+    uint32_t overflowCapacity, overflowStride, overflowOffset, mappingBytes;
+};
 
 struct alignas(64) SharedHeader
 {

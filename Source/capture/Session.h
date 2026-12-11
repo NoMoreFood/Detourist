@@ -87,6 +87,9 @@ private:
         Handle process;
         Transport transport;
         Handle breakpointSuspension;
+        Event breakpointEvent{};
+        bool leaving = false;
+        FILETIME captureStart{};
         TargetPhase phase = TargetPhase::Recording;
         std::wstring image;
         int64_t parent = 0;
@@ -120,6 +123,7 @@ private:
     void RecordModules(Target& target);
     void RecordModuleChanges(Target& target);
     void PumpDebugger();
+    [[nodiscard]] HANDLE StoppedProcess() const;
     void PublishStatus(const std::wstring& message = {});
     std::wstring databasePath_;
     CaptureOptions options_;

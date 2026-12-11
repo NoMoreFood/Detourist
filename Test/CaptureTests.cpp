@@ -536,6 +536,38 @@ void TransportPressure()
     Require(valid && received == perThread * 4, "Transport lost, reordered, or duplicated records.");
 }
 
+void TransportReaderBounds()
+{
+    // A producer cannot change the reader's mapped extent or redirect an already published record.
+    Transport consumer, producer;
+    auto name = L"Local\\DetouristBoundedQueueTest." + std::to_wstring(GetCurrentProcessId());
+    consumer.Create(name, GetCurrentProcessId(), 128, 0, AllApis, false);
+    Require(producer.Open(name), "Cannot open bounded queue fixture.");
+    std::vector<std::byte> overflow(InlineSlotPayloadBytes + 1, std::byte{0x5A});
+    producer.Header()->overflowOffset = 0;
+    producer.Header()->overflowStride = 0;
+    producer.Header()->overflowCapacity = 0;
+    producer.Header()->payloadCapacity = 0;
+    producer.Publish(Event{}, overflow);
+    auto first = producer.Acquire();
+    auto second = producer.Acquire();
+    first->event = second->event = {};
+    second->event.callId = 123;
+    producer.Publish(second);
+    first->event.payloadBytes = producer.Header()->inlinePayloadCapacity + 1;
+    producer.Publish(first);
+    producer.Header()->stride = 0;
+    producer.Header()->capacity = 1;
+    producer.Header()->inlinePayloadCapacity = UINT32_MAX;
+    Record record;
+    Require(consumer.Read(record) && record.payload == overflow, "Overflow layout changed after opening the queue.");
+    Require(consumer.Read(record) && record.event.callId == 123, "Producer redirected a published record.");
+    bool rejected = false;
+    try { static_cast<void>(consumer.Read(record)); }
+    catch (const std::runtime_error&) { rejected = true; }
+    Require(rejected, "Reader accepted a payload beyond the actual slot.");
+}
+
 void TransportSuspendedProducer()
 {
     // A thread paused while preparing a snapshot must not block completed records from other threads.
@@ -1452,6 +1484,7 @@ int wmain(int argc, wchar_t** argv)
             TraceSizeThreshold(output);
             TransportPressure();
             TransportSuspendedProducer();
+            TransportReaderBounds();
             std::wcout << L"PASS: storage ownership, metadata errors, filters, layouts, paging and transport.\n";
             return 0;
         }

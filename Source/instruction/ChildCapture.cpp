@@ -83,6 +83,8 @@ void CompleteInstructionChild(InstructionFrame& call, bool success)
     {
         request->processId = information.dwProcessId;
         request->threadId = information.dwThreadId;
+        request->processHandle = reinterpret_cast<uintptr_t>(information.hProcess);
+        request->threadHandle = reinterpret_cast<uintptr_t>(information.hThread);
         request->error = 0;
         request->suspended = (call.childFlags & (call.nativeChild ? 1u : CREATE_SUSPENDED)) != 0;
         InterlockedExchange(&request->state, static_cast<LONG>(ChildRequestState::Pending));

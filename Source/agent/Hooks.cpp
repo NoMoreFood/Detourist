@@ -134,6 +134,8 @@ void ChildLaunch::Complete(bool success)
     {
         request_->processId = information.dwProcessId;
         request_->threadId = information.dwThreadId;
+        request_->processHandle = reinterpret_cast<uintptr_t>(information.hProcess);
+        request_->threadHandle = reinterpret_cast<uintptr_t>(information.hThread);
         request_->error = 0;
         request_->suspended = (flags_ & (native_ ? 1u : CREATE_SUSPENDED)) != 0;
         InterlockedExchange(&request_->state, static_cast<LONG>(ChildRequestState::Pending));

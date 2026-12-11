@@ -40,6 +40,8 @@ public:
     static void CloseRemote(HANDLE process, const TransportHandles& handles);
     [[nodiscard]] Slot* Acquire();
     void Publish(Slot* slot);
+    void Publish(Event event, std::span<const std::byte> payload);
+    uint32_t PayloadCapacity() const { return layout_.payloadCapacity; }
     [[nodiscard]] bool Read(Record& record);
     // Borrowed records remain valid until their consumer returns.
     template<class Consumer>
@@ -81,10 +83,13 @@ private:
     [[nodiscard]] bool BindEvents(bool create);
     [[nodiscard]] bool Map(uint32_t processId, uint64_t captureIdentity = 0);
     [[nodiscard]] bool MapCatalog(bool bindCatalog);
+    [[nodiscard]] Slot* ReadSlot(uint32_t index) const;
+    [[nodiscard]] OverflowSlot* ReadOverflow(uint32_t index) const;
     uint32_t ReadBatch(uint32_t limit, const void* context, void (*consume)(const void*, const RecordView&));
     uint32_t ReadAbandoned(const void* context, void (*consume)(const void*, const RecordView&));
     SharedHeader* header_ = nullptr;
-    uint32_t readHead_ = 0;
+    PoolLayout layout_{};
+    std::vector<uint32_t> pendingSlots_;
     std::wstring name_;
     Handle mapping_, data_, space_, ready_, resume_, break_, controller_, bootstrapRelease_;
     Handle catalogMapping_, startupThread_;

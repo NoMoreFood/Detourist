@@ -77,6 +77,7 @@ void Transport::Create(const std::wstring& name, uint32_t processId, uint32_t bu
         capacity * 2 <= MaximumTransportCapacity) capacity *= 2;
     uint32_t overflowOffset = static_cast<uint32_t>(sizeof(SharedHeader)) + capacity * stride;
     uint32_t bytes = overflowOffset + static_cast<uint32_t>(overflowBytes);
+    layout_ = {capacity, stride, payload, inlinePayload, overflowCapacity, overflowStride, overflowOffset, bytes};
     mapping_.reset(CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, name.c_str()));
     Check(static_cast<bool>(mapping_), "Create capture buffer");
     if (GetLastError() == ERROR_ALREADY_EXISTS) throw std::runtime_error("Capture buffer already exists.");
@@ -118,12 +119,12 @@ void Transport::Create(const std::wstring& name, uint32_t processId, uint32_t bu
         header_->asyncIo[index].next = index + 1 < AsyncIoCapacity ? index + 2 : 0;
     for (uint32_t index = 0; index < capacity; ++index)
     {
-        auto slot = PoolSlot(header_, index);
+        auto slot = ReadSlot(index + 1);
         slot->index = index + 1;
         slot->next = index + 1 < capacity ? index + 2 : 0;
     }
     for (uint32_t index = 0; index < overflowCapacity; ++index)
-        PoolOverflowSlot(header_, index)->next = index + 1 < overflowCapacity ? index + 2 : 0;
+        ReadOverflow(index + 1)->next = index + 1 < overflowCapacity ? index + 2 : 0;
 
     // Keep wakeups and debugger control independent of record storage.
     Check(BindEvents(true), "Create capture signals");
@@ -163,7 +164,7 @@ bool Transport::Map(uint32_t processId, uint64_t captureIdentity)
     // Validate the mapped extent before reading its header or accepting advertised slot boundaries.
     MEMORY_BASIC_INFORMATION mapped{};
     if (!header_ || !VirtualQuery(header_, &mapped, sizeof(mapped))) return false;
-    if (!ValidPoolHeader(header_, mapped.RegionSize, processId, captureIdentity))
+    if (!ValidPoolHeader(header_, mapped.RegionSize, processId, captureIdentity, &layout_))
     {
         SetLastError(ERROR_INVALID_DATA);
         return false;
@@ -414,12 +415,35 @@ Slot* Transport::Acquire()
         if (!CollectorAlive()) return false;
         WaitForSingleObject(space_.get(), AcquireSpaceTimeoutMs);
         return true;
-    });
+    }, [this](uint32_t index) { return ReadSlot(index); });
 }
 
 void Transport::Publish(Slot* slot)
 {
     if (PublishSlot(header_, slot) && header_->collectorWaiting) SetEvent(data_.get());
+}
+
+void Transport::Publish(Event event, std::span<const std::byte> payload)
+{
+    // Out-of-process observers must never copy through a target-supplied offset or payload length.
+    auto slot = Acquire();
+    if (!slot) return;
+    auto data = reinterpret_cast<std::byte*>(slot) + sizeof(Slot);
+    auto capacity = layout_.inlinePayloadCapacity;
+    if (payload.size() > capacity && layout_.overflowCapacity)
+    {
+        auto index = AcquireOverflow(header_, [this](uint32_t id) { return ReadOverflow(id); });
+        if (index)
+        {
+            slot->overflowIndex = index;
+            data = reinterpret_cast<std::byte*>(ReadOverflow(index)) + sizeof(OverflowSlot);
+            capacity = layout_.payloadCapacity;
+        }
+    }
+    event.payloadBytes = static_cast<uint32_t>(std::min<size_t>(payload.size(), capacity));
+    if (event.payloadBytes) memcpy(data, payload.data(), event.payloadBytes);
+    slot->event = event;
+    Publish(slot);
 }
 
 bool Transport::Read(Record& record)
@@ -433,12 +457,27 @@ bool Transport::Read(Record& record)
     }) != 0;
 }
 
+Slot* Transport::ReadSlot(uint32_t index) const
+{
+    // The whole tier fits the mapped extent, so only the one-based queue index is untrusted.
+    if (!index || index > layout_.capacity) throw std::runtime_error("Invalid capture slot.");
+    auto base = reinterpret_cast<std::byte*>(header_) + sizeof(SharedHeader);
+    return reinterpret_cast<Slot*>(base + (index - 1) * layout_.stride);
+}
+
+OverflowSlot* Transport::ReadOverflow(uint32_t index) const
+{
+    if (!index || index > layout_.overflowCapacity) throw std::runtime_error("Invalid capture overflow slot.");
+    auto base = reinterpret_cast<std::byte*>(header_) + layout_.overflowOffset;
+    return reinterpret_cast<OverflowSlot*>(base + (index - 1) * layout_.overflowStride);
+}
+
 uint32_t Transport::ReadBatch(uint32_t limit, const void* context,
     void (*consume)(const void*, const RecordView&))
 {
     // Return consumed slots together without withholding a small queue's working capacity.
-    const auto batchLimit = std::min(ReadBatchMaximum, std::max(1u, header_->capacity / 4));
-    Slot* freeHead = nullptr;
+    const auto batchLimit = std::min(ReadBatchMaximum, std::max(1u, layout_.capacity / 4));
+    uint32_t freeHead = 0;
     Slot* freeTail = nullptr;
     uint32_t count = 0, received = 0;
     auto release = [&](Transport*)
@@ -449,20 +488,21 @@ uint32_t Transport::ReadBatch(uint32_t limit, const void* context,
         {
             freeTail->next = PoolIndex(head);
             auto observed = InterlockedCompareExchange64(&header_->freeSlots,
-                NextPoolHead(head, freeHead->index), head);
+                NextPoolHead(head, freeHead), head);
             if (observed == head) break;
             head = observed;
         }
         InterlockedAdd64(&header_->dequeue, count);
         if (header_->waiters) SetEvent(space_.get());
-        freeHead = freeTail = nullptr;
+        freeHead = 0;
+        freeTail = nullptr;
         count = 0;
     };
     std::unique_ptr<Transport, decltype(release)> batch(this, release);
     while (received < limit)
     {
         // Detach completed records and restore their publication order before borrowing their payloads.
-        if (!readHead_)
+        if (pendingSlots_.empty())
         {
             auto head = ReadShared64(header_->readySlots);
             while (PoolIndex(head))
@@ -475,34 +515,34 @@ uint32_t Transport::ReadBatch(uint32_t limit, const void* context,
             if (!index) break;
             while (index)
             {
-                auto completed = PoolSlot(header_, index - 1);
-                auto next = static_cast<uint32_t>(completed->next);
-                completed->next = readHead_;
-                readHead_ = index;
-                index = next;
+                if (pendingSlots_.size() >= layout_.capacity) throw std::runtime_error("Invalid capture queue.");
+                auto completed = ReadSlot(index);
+                pendingSlots_.push_back(index);
+                index = static_cast<uint32_t>(completed->next);
             }
         }
-        auto slot = PoolSlot(header_, readHead_ - 1);
+        const auto index = pendingSlots_.back();
+        auto slot = ReadSlot(index);
         const auto overflowIndex = slot->overflowIndex;
+        const auto event = slot->event;
+        const auto inputBytes = slot->inputBytes;
         const std::byte* payloadData = reinterpret_cast<const std::byte*>(slot) + sizeof(Slot);
-        uint32_t maxPayload = header_->inlinePayloadCapacity;
+        uint32_t maxPayload = layout_.inlinePayloadCapacity;
+        OverflowSlot* overflow = nullptr;
         if (overflowIndex)
         {
-            if (overflowIndex > header_->overflowCapacity) throw std::runtime_error("Invalid capture record.");
-            payloadData = OverflowPayload(header_, overflowIndex - 1);
-            maxPayload = header_->payloadCapacity;
+            overflow = ReadOverflow(overflowIndex);
+            payloadData = reinterpret_cast<const std::byte*>(overflow) + sizeof(OverflowSlot);
+            maxPayload = layout_.payloadCapacity;
         }
-        if (slot->event.payloadBytes > maxPayload ||
-            (slot->event.kind == EventKind::Completed && slot->inputBytes > slot->event.payloadBytes))
+        if (event.payloadBytes > maxPayload || (event.kind == EventKind::Completed && inputBytes > event.payloadBytes))
             throw std::runtime_error("Invalid capture record.");
-        consume(context,
-            {slot->event, {payloadData, slot->event.payloadBytes}, slot->entryTimestamp, slot->inputBytes});
-        readHead_ = static_cast<uint32_t>(slot->next);
+        consume(context, {event, {payloadData, event.payloadBytes}, slot->entryTimestamp, inputBytes});
+        pendingSlots_.pop_back();
 
         // The small overflow tier returns immediately so producers do not wait for the rest of the batch.
-        if (overflowIndex)
+        if (overflow)
         {
-            auto overflow = PoolOverflowSlot(header_, overflowIndex - 1);
             auto head = ReadShared64(header_->freeOverflowSlots);
             for (;;)
             {
@@ -518,9 +558,9 @@ uint32_t Transport::ReadBatch(uint32_t limit, const void* context,
         slot->inputBytes = 0;
         slot->payloadOffset = 0;
         slot->entryTimestamp = 0;
-        slot->next = freeHead ? freeHead->index : 0;
+        slot->next = freeHead;
         if (!freeHead) freeTail = slot;
-        freeHead = slot;
+        freeHead = index;
         ++received;
         if (++count == batchLimit) release(this);
     }
@@ -530,27 +570,32 @@ uint32_t Transport::ReadBatch(uint32_t limit, const void* context,
 uint32_t Transport::ReadAbandoned(const void* context, void (*consume)(const void*, const RecordView&))
 {
     // Every slot outside the free and ready lists is still owned by a producer, which no longer runs.
-    const auto capacity = header_->capacity;
+    const auto capacity = layout_.capacity;
     std::vector<bool> released(capacity);
     for (auto head : {ReadShared64(header_->freeSlots), ReadShared64(header_->readySlots)})
     {
-        uint32_t steps = 0;
-        for (auto index = PoolIndex(head); index && index <= capacity && steps++ < capacity && !released[index - 1];
-            index = PoolIndex(PoolSlot(header_, index - 1)->next)) released[index - 1] = true;
+        for (auto index = PoolIndex(head); index; )
+        {
+            auto slot = ReadSlot(index);
+            if (released[index - 1]) throw std::runtime_error("Invalid capture queue.");
+            released[index - 1] = true;
+            index = static_cast<uint32_t>(slot->next);
+        }
     }
-    for (auto index = readHead_; index && index <= capacity && !released[index - 1];
-        index = PoolIndex(PoolSlot(header_, index - 1)->next)) released[index - 1] = true;
+    for (auto index : pendingSlots_) released[index - 1] = true;
 
     // Only completed deferred entries are recoverable; a slot abandoned while being written stays uncommitted.
     uint32_t recovered = 0;
     for (uint32_t index = 0; index < capacity; ++index)
     {
-        auto slot = PoolSlot(header_, index);
-        if (released[index] || !slot->entryTimestamp || slot->event.kind != EventKind::Enter || slot->overflowIndex ||
-            slot->bufferDelta || slot->payloadOffset || slot->event.payloadBytes > header_->inlinePayloadCapacity)
-            continue;
-        consume(context, {slot->event, {reinterpret_cast<const std::byte*>(slot) + sizeof(Slot),
-            slot->event.payloadBytes}, slot->entryTimestamp, 0});
+        if (released[index]) continue;
+        auto slot = ReadSlot(index + 1);
+        const auto timestamp = slot->entryTimestamp;
+        const auto event = slot->event;
+        if (!timestamp || event.kind != EventKind::Enter || slot->overflowIndex || slot->bufferDelta ||
+            slot->payloadOffset || event.payloadBytes > layout_.inlinePayloadCapacity) continue;
+        consume(context, {event, {reinterpret_cast<const std::byte*>(slot) + sizeof(Slot),
+            event.payloadBytes}, timestamp, 0});
         slot->entryTimestamp = 0;
         auto head = ReadShared64(header_->freeSlots);
         for (;;)
