@@ -1,8 +1,11 @@
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Windows;
@@ -977,6 +980,71 @@ public partial class MainWindow
         OpenStackSource(frame);
     }
 
+    private static class SourceEditor
+    {
+        private const int TokenLinkedToken = 19;
+        private const int TokenElevation = 20;
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct StartupInfo
+        {
+            public int Size;
+            public nint Reserved, Desktop, Title;
+            public int X, Y, Width, Height, Columns, Rows, Attributes, Flags;
+            public short Show, ReservedSize;
+            public nint ReservedData, Input, Output, Error;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct ProcessInformation
+        {
+            public nint Process, Thread;
+            public int ProcessId, ThreadId;
+        }
+
+        [DllImport("advapi32.dll")]
+        private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int information,
+            out int elevated, int size, out int returned);
+
+        [DllImport("advapi32.dll", EntryPoint = "GetTokenInformation")]
+        private static extern bool GetLinkedToken(SafeAccessTokenHandle token, int information,
+            out nint linked, int size, out int returned);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern bool CreateProcessWithTokenW(SafeAccessTokenHandle token, int logonFlags,
+            string application, StringBuilder command, int flags, nint environment, string? directory,
+            ref StartupInfo startup, out ProcessInformation information);
+
+        public static bool OpenCode(string executable, string location)
+        {
+            // Keep normal launches on the current desktop and never pass elevation to an editor or its extensions.
+            using var user = WindowsIdentity.GetCurrent(TokenAccessLevels.Query);
+            if (!GetTokenInformation(user.AccessToken, TokenElevation, out var elevated, sizeof(int), out _))
+                return false;
+            if (elevated == 0)
+            {
+                var start = new ProcessStartInfo(executable) { UseShellExecute = false };
+                start.ArgumentList.Add("--goto");
+                start.ArgumentList.Add(location);
+                Process.Start(start)?.Dispose();
+                return true;
+            }
+
+            // Use only this account's linked, unelevated token. Fall back to the system editor if unavailable.
+            if (!GetLinkedToken(user.AccessToken, TokenLinkedToken, out var handle, IntPtr.Size, out _)) return false;
+            using var linked = new SafeAccessTokenHandle(handle);
+            if (!GetTokenInformation(linked, TokenElevation, out elevated, sizeof(int), out _) || elevated != 0)
+                return false;
+            var startup = new StartupInfo { Size = Marshal.SizeOf<StartupInfo>() };
+            var command = new StringBuilder($"\"{executable}\" --goto \"{location}\"");
+            if (!CreateProcessWithTokenW(linked, 0, executable, command, 0, 0, null, ref startup, out var info))
+                return false;
+            using var process = new SafeProcessHandle(info.Process, true);
+            using var thread = new SafeWaitHandle(info.Thread, true);
+            return true;
+        }
+    }
+
     private void OpenStackSource(StackFrameItem frame)
     {
         try
@@ -993,10 +1061,10 @@ public partial class MainWindow
                 Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
                     "Microsoft VS Code", "Code.exe")
             }.FirstOrDefault(File.Exists);
-            var start = new ProcessStartInfo(code ?? Path.Combine(Environment.GetFolderPath(
-                Environment.SpecialFolder.System), "notepad.exe")) { UseShellExecute = false };
-            if (code is not null) start.ArgumentList.Add("--goto");
-            start.ArgumentList.Add(code is null ? frame.Source : $"{frame.Source}:{Math.Max(1, frame.Line)}");
+            if (code is not null && SourceEditor.OpenCode(code, $"{frame.Source}:{Math.Max(1, frame.Line)}")) return;
+            var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "notepad.exe"))
+                { UseShellExecute = false };
+            start.ArgumentList.Add(frame.Source);
             Process.Start(start)?.Dispose();
         }
         catch (Exception error) when (error is IOException or Win32Exception or ArgumentException)
