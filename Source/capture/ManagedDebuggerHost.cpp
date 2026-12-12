@@ -7,7 +7,7 @@ int wmain(int count, wchar_t** arguments)
 {
     using namespace Detourist;
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
-    if (count != 5) return ERROR_INVALID_PARAMETER;
+    if (count != 4) return ERROR_INVALID_PARAMETER;
     auto processId = static_cast<DWORD>(wcstoul(arguments[1], nullptr, 10));
     Transport transport;
     if (!processId) return ERROR_INVALID_PARAMETER;
@@ -19,18 +19,21 @@ int wmain(int count, wchar_t** arguments)
     if (!ready || !stop || !process) return ERROR_INVALID_HANDLE;
 
     // Keep legacy runtime selection local to this observer process.
-    bool legacy = !wcscmp(arguments[4], L"legacy");
+    bool legacy = !wcscmp(arguments[3], L"legacy");
+    std::wstring runtime;
     if (legacy)
     {
-        auto directory = std::filesystem::path(arguments[3]).parent_path();
-        SetEnvironmentVariableW(L"COMPLUS_InstallRoot", directory.parent_path().c_str());
-        SetEnvironmentVariableW(L"COMPLUS_Version", L"v2.0.50727");
+        runtime = LegacyRuntimePath(sizeof(void*));
+        if (runtime.empty()) return ERROR_PATH_NOT_FOUND;
+        auto directory = std::filesystem::path(runtime).parent_path();
+        if (!SetEnvironmentVariableW(L"COMPLUS_InstallRoot", directory.parent_path().c_str()) ||
+            !SetEnvironmentVariableW(L"COMPLUS_Version", L"v2.0.50727")) return GetLastError();
     }
     auto result = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     if (FAILED(result)) return static_cast<int>(result);
     try
     {
-        auto debugger = AttachManagedDebugger(processId, transport, arguments[3], legacy, result);
+        auto debugger = AttachManagedDebugger(processId, transport, runtime, legacy, result);
         if (debugger)
         {
             SetEvent(ready.get());

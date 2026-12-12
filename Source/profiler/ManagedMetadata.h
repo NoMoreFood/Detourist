@@ -13,7 +13,7 @@
 
 namespace Detourist
 {
-bool IsValueTypeBase(IMetaDataImport* metadata, mdToken base);
+[[nodiscard]] bool IsValueTypeBase(IMetaDataImport* metadata, mdToken base);
 uint32_t ManagedScalarBytes(CorElementType element);
 
 // Both metadata layout and IL instrumentation consume ECMA-335 compressed signature integers.
@@ -80,6 +80,7 @@ private:
     using Definition = std::pair<ModuleID, mdTypeDef>;
     ModuleID Assembly(ModuleID source, mdAssemblyRef reference);
     Definition Named(ModuleID module, const wchar_t* name, mdTypeDef enclosing, uint32_t depth);
+    Definition NamedInFile(AssemblyID assembly, const wchar_t* file, const wchar_t* name, uint32_t depth);
     Definition Reference(ModuleID module, mdTypeRef token, uint32_t depth);
     std::mutex mutex_;
     std::map<std::tuple<ModuleID, mdTypeDef, std::vector<ClassID>>, ClassID> classes_;
@@ -104,12 +105,14 @@ struct ManagedMethod
     uint32_t instrumentedArguments = 0;
 };
 
-bool ReadManagedMethod(ICorProfilerInfo2* profiler, FunctionID function, ManagedMethod& method,
+[[nodiscard]] bool ReadManagedMethod(ICorProfilerInfo2* profiler, FunctionID function, ManagedMethod& method,
     ManagedClasses& classes, bool resolveGenerics = true);
-bool ReadManagedMethod(ICorProfilerInfo2* profiler, ModuleID module, mdMethodDef token, ManagedMethod& method);
-bool FrameworkModule(const std::wstring& path);
-bool FrameworkIdentity(IMetaDataImport* metadata);
-bool ReadManagedMethod(IMetaDataImport* metadata, const std::wstring& path, mdMethodDef token, ManagedMethod& method,
+[[nodiscard]] bool ReadManagedMethod(ICorProfilerInfo2* profiler, ModuleID module,
+    mdMethodDef token, ManagedMethod& method);
+[[nodiscard]] bool FrameworkModule(const std::wstring& path);
+[[nodiscard]] bool FrameworkIdentity(IMetaDataImport* metadata);
+[[nodiscard]] bool ReadManagedMethod(IMetaDataImport* metadata, const std::wstring& path,
+    mdMethodDef token, ManagedMethod& method,
     std::vector<BYTE>* resultSignature = nullptr);
 
 // Rewritten IL pins references only while the native callback copies these regions.
@@ -129,7 +132,7 @@ enum class ManagedCallPhase : uint32_t { Enter, Leave, Tailcall };
 using ManagedCallback = void (WINAPI*)(ManagedMethod*, const ManagedArgument*, ManagedCallPhase);
 using ManagedSnapshotGuard = BOOL (WINAPI*)(BOOL);
 
-HRESULT InstrumentManagedMethod(ICorProfilerInfo* profiler, ModuleID coreLibrary, ManagedMethod* method,
+[[nodiscard]] HRESULT InstrumentManagedMethod(ICorProfilerInfo* profiler, ModuleID coreLibrary, ManagedMethod* method,
     std::span<const BYTE> original, ULONG stringLengthOffset, ULONG stringDataOffset,
     ManagedCallback callback, ManagedSnapshotGuard guard, std::vector<BYTE>& output);
 }

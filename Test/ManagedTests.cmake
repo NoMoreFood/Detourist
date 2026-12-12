@@ -13,6 +13,9 @@ if(BUILD_TESTING AND DETOURIST_BUILD_PROFILER)
     set(managed_targets "${managed_core}" "${managed_framework}")
     set(managed_runtime_commands)
     if(EXISTS "${DETOURIST_LEGACY_CLR_DIRECTORY}/mscorwks.dll")
+        # An isolated CLR test installation is selected at build time, never by a target process.
+        target_compile_definitions(detourist_capture PRIVATE
+            "DETOURIST_TEST_CLR_DIRECTORY=L\"${DETOURIST_LEGACY_CLR_DIRECTORY}\"")
         set(managed_legacy "${managed_output}Release/net35${managed_runtime_suffix}/DetouristManagedTarget.exe")
         list(APPEND managed_targets "${managed_legacy}")
         list(APPEND managed_arguments "-p:LegacyClrTests=true")

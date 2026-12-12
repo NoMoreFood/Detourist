@@ -120,7 +120,7 @@ public:
     }
 };
 
-void SignatureNumber(std::vector<BYTE>& output, uint32_t value)
+static void SignatureNumber(std::vector<BYTE>& output, uint32_t value)
 {
     BYTE data[4];
     auto size = CorSigCompressData(value, data);
@@ -238,7 +238,7 @@ struct IlInstruction
     std::vector<uint32_t> targets;
 };
 
-template<class T> T IlRead(std::span<const BYTE> input, size_t offset)
+template<class T> static T IlRead(std::span<const BYTE> input, size_t offset)
 {
     if (offset > input.size() || sizeof(T) > input.size() - offset)
         throw std::runtime_error("Incomplete CLR method body.");
@@ -408,7 +408,7 @@ HRESULT InstrumentManagedMethod(ICorProfilerInfo* profiler, ModuleID coreLibrary
 
         // Import public helpers from the loaded core library for arrays whose element type is not in the signature.
         mdToken arrayAddress = 0, arrayLength = 0;
-        if (std::any_of(types.begin(), types.end(), [](const auto& type) { return type.runtimeArray; }))
+        if (std::ranges::any_of(types, &InstrumentedType::runtimeArray))
         {
             ComPtr<IMetaDataImport> core;
             if (!coreLibrary) return E_NOTIMPL;

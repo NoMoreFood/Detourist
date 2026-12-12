@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <filesystem>
 #include <vector>
 
 namespace Detourist
@@ -57,8 +58,8 @@ private:
     HRESULT result_ = S_OK;
 };
 
-std::unique_ptr<ManagedDebugger> StartManagedDebugger(DWORD processId, Transport& transport,
-    const std::wstring& runtime, bool legacy, uint32_t pointerSize, HRESULT& result)
+static std::unique_ptr<ManagedDebugger> StartManagedDebugger(DWORD processId, Transport& transport,
+    bool legacy, uint32_t pointerSize, HRESULT& result)
 {
     // Each runtime observer owns its debugger and publishes through the target's shared queue.
     auto name = transport.Name();
@@ -66,8 +67,8 @@ std::unique_ptr<ManagedDebugger> StartManagedDebugger(DWORD processId, Transport
     Handle stop(CreateEventW(nullptr, TRUE, FALSE, (name + L".managed.stop").c_str()));
     if (!ready || !stop) { result = HRESULT_FROM_WIN32(GetLastError()); return nullptr; }
     auto executable = ArchitectureDirectory(pointerSize) + L"\\DetouristManagedDebugger.exe";
-    auto command = L"\"" + executable + L"\" " + std::to_wstring(processId) + L" \"" + name + L"\" \"" +
-        runtime + L"\" " + (legacy ? L"legacy" : L"desktop");
+    auto command = L"\"" + executable + L"\" " + std::to_wstring(processId) + L" \"" + name + L"\" " +
+        (legacy ? L"legacy" : L"desktop");
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION information{};
     if (!CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
@@ -93,7 +94,7 @@ std::unique_ptr<ManagedDebugger> StartManagedDebugger(DWORD processId, Transport
 }
 #endif
 
-HRESULT ProfilerPipeTransfer(HANDLE pipe, void* buffer, DWORD bytes, bool write, uint64_t deadline)
+static HRESULT ProfilerPipeTransfer(HANDLE pipe, void* buffer, DWORD bytes, bool write, uint64_t deadline)
 {
     Handle completed(CreateEventW(nullptr, TRUE, FALSE, nullptr));
     if (!completed) return HRESULT_FROM_WIN32(GetLastError());
@@ -125,7 +126,7 @@ HRESULT ProfilerPipeTransfer(HANDLE pipe, void* buffer, DWORD bytes, bool write,
     return S_OK;
 }
 
-HRESULT AttachCoreProfiler(DWORD processId, const GUID& profiler, const std::wstring& path)
+static HRESULT AttachCoreProfiler(DWORD processId, const GUID& profiler, const std::wstring& path)
 {
     auto name = L"\\\\.\\pipe\\dotnet-diagnostic-" + std::to_wstring(processId);
     auto deadline = GetTickCount64() + ManagedAttachTimeoutMs;
@@ -133,13 +134,18 @@ HRESULT AttachCoreProfiler(DWORD processId, const GUID& profiler, const std::wst
     while (GetTickCount64() < deadline)
     {
         pipe.reset(CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED, nullptr));
+            FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr));
         if (pipe) break;
         auto error = GetLastError();
         if (error != ERROR_PIPE_BUSY) return HRESULT_FROM_WIN32(error);
         WaitNamedPipeW(name.c_str(), PipeBusyWaitMs);
     }
     if (!pipe) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+
+    // Only send the attach request to a diagnostics server owned by the selected process.
+    ULONG server = 0;
+    if (!GetNamedPipeServerProcessId(pipe.get(), &server)) return HRESULT_FROM_WIN32(GetLastError());
+    if (server != processId) return E_ACCESSDENIED;
 
     // A single diagnostics connection carries one attach request and its HRESULT response.
     constexpr char magic[14] = "DOTNET_IPC_V1";
@@ -177,6 +183,20 @@ HRESULT AttachCoreProfiler(DWORD processId, const GUID& profiler, const std::wst
     return result;
 }
 
+std::wstring LegacyRuntimePath(uint32_t pointerSize)
+{
+    // Resolve the debugger's runtime independently of the target's module list.
+#ifdef DETOURIST_TEST_CLR_DIRECTORY
+    if (pointerSize == sizeof(void*))
+        return (std::filesystem::path(DETOURIST_TEST_CLR_DIRECTORY) / L"mscorwks.dll").make_preferred().native();
+#endif
+    wchar_t windows[MAX_PATH];
+    auto length = GetSystemWindowsDirectoryW(windows, MAX_PATH);
+    if (!length || length >= MAX_PATH) return {};
+    auto framework = pointerSize == 8 ? L"\\Microsoft.NET\\Framework64" : L"\\Microsoft.NET\\Framework";
+    return std::wstring(windows) + framework + L"\\v2.0.50727\\mscorwks.dll";
+}
+
 ManagedAttachment AttachManagedProfiler(DWORD processId, Transport& transport, uint32_t pointerSize)
 {
     ManagedAttachment attachment;
@@ -185,15 +205,21 @@ ManagedAttachment AttachManagedProfiler(DWORD processId, Transport& transport, u
     if (!snapshot) { attachment.result = HRESULT_FROM_WIN32(GetLastError()); return attachment; }
     MODULEENTRY32W module{sizeof(module)};
     bool core = false, desktop = false, legacy = false;
-    std::wstring runtime;
     if (!Module32FirstW(snapshot.get(), &module)) return attachment;
     do
     {
         core |= !_wcsicmp(module.szModule, L"coreclr.dll");
         desktop |= !_wcsicmp(module.szModule, L"clr.dll");
-        legacy |= !_wcsicmp(module.szModule, L"mscorwks.dll");
-        if (!_wcsicmp(module.szModule, L"clr.dll") || !_wcsicmp(module.szModule, L"mscorwks.dll"))
-            runtime = module.szExePath;
+        if (!_wcsicmp(module.szModule, L"mscorwks.dll"))
+        {
+            auto expected = LegacyRuntimePath(pointerSize);
+            if (expected.empty() || _wcsicmp(module.szExePath, expected.c_str()))
+            {
+                attachment.result = E_ACCESSDENIED;
+                return attachment;
+            }
+            legacy = true;
+        }
     } while (Module32NextW(snapshot.get(), &module));
     if (!core && !desktop && !legacy) return attachment;
     GUID profiler{};
@@ -203,7 +229,7 @@ ManagedAttachment AttachManagedProfiler(DWORD processId, Transport& transport, u
     if (core) result = AttachCoreProfiler(processId, profiler, path);
     if ((desktop || legacy) && SUCCEEDED(result))
 #ifdef DETOURIST_BUILD_MANAGED_DEBUGGER
-        attachment.debugger = StartManagedDebugger(processId, transport, runtime, legacy, pointerSize, result);
+        attachment.debugger = StartManagedDebugger(processId, transport, legacy, pointerSize, result);
 #else
         result = E_NOTIMPL;
     static_cast<void>(transport);

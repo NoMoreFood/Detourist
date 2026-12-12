@@ -47,14 +47,14 @@ constexpr uint32_t MinXSaveBytes = 576;
 constexpr uint32_t MaxXSaveBytes = 3072;
 constexpr uint32_t FirstDynamicXStateComponent = 2;
 constexpr uint32_t MaxXStateComponent = 8;
-std::atomic<uint32_t> ProfilerObjects = 0;
+static std::atomic<uint32_t> ProfilerObjects = 0;
 class Profiler;
-void WINAPI AttachedManagedCall(ManagedMethod* method, const ManagedArgument* arguments, ManagedCallPhase phase);
-std::atomic<Profiler*> LegacyProfiler = nullptr;
-SRWLOCK RuntimeProfilersLock = SRWLOCK_INIT;
-Profiler* RuntimeProfilers = nullptr;
+static void WINAPI AttachedManagedCall(ManagedMethod* method, const ManagedArgument* arguments, ManagedCallPhase phase);
+static std::atomic<Profiler*> LegacyProfiler = nullptr;
+static SRWLOCK RuntimeProfilersLock = SRWLOCK_INIT;
+static Profiler* RuntimeProfilers = nullptr;
 
-bool SafeRead(void* destination, const void* source, size_t bytes)
+static bool SafeRead(void* destination, const void* source, size_t bytes)
 {
     __try
     {
@@ -79,8 +79,8 @@ struct ManagedFrame
 };
 
 struct ManagedThread;
-SRWLOCK ManagedThreadsLock = SRWLOCK_INIT;
-ManagedThread* ManagedThreads = nullptr;
+static SRWLOCK ManagedThreadsLock = SRWLOCK_INIT;
+static ManagedThread* ManagedThreads = nullptr;
 
 struct ManagedThread
 {
@@ -128,9 +128,9 @@ struct ManagedThread
     }
 };
 thread_local ManagedThread ManagedFrames;
-thread_local bool AttachedSnapshotActive = false;
+static thread_local bool AttachedSnapshotActive = false;
 
-BOOL WINAPI GuardAttachedSnapshot(BOOL enter)
+static BOOL WINAPI GuardAttachedSnapshot(BOOL enter)
 {
     if (enter && AttachedSnapshotActive) return FALSE;
     AttachedSnapshotActive = enter != FALSE;
@@ -348,6 +348,7 @@ public:
 
 private:
     HRESULT InitializeRuntime(IUnknown* information, bool attached);
+    uint32_t RegisterMethod(const ManagedMethod& method, uint32_t argumentCount);
     HRESULT Instrument(ModuleID module, mdMethodDef token, ICorProfilerFunctionControl* control,
         FunctionID function = 0);
     void RequestModuleRejit(ModuleID module);
@@ -611,6 +612,20 @@ void Profiler::RequestModuleRejit(ModuleID module)
     request();
 }
 
+uint32_t Profiler::RegisterMethod(const ManagedMethod& method, uint32_t argumentCount)
+{
+    DynamicApiMetadata metadata{};
+    metadata.argumentCount = argumentCount;
+    auto moduleName = Utf8(method.moduleName), name = Utf8(method.name);
+    strncpy_s(metadata.module, moduleName.c_str(), _TRUNCATE);
+    strncpy_s(metadata.name, name.c_str(), _TRUNCATE);
+    auto parameters = method.decodedArguments ? method.parameters :
+        L"Raw CLR argument regions; " + method.parameters;
+    wcsncpy_s(metadata.parameters, parameters.c_str(), _TRUNCATE);
+    return bridge_.registerApi(&metadata, method.layout.data(),
+        static_cast<uint32_t>(method.layout.size()));
+}
+
 HRESULT Profiler::Instrument(ModuleID module, mdMethodDef token, ICorProfilerFunctionControl* control,
     FunctionID function)
 {
@@ -639,16 +654,7 @@ HRESULT Profiler::Instrument(ModuleID module, mdMethodDef token, ICorProfilerFun
             if (FAILED(result = InstrumentManagedMethod(information_.Get(), classes_.CoreLibrary(), method.get(),
                 {original, originalBytes}, stringLengthOffset_, stringDataOffset_, &AttachedManagedCall,
                 &GuardAttachedSnapshot, instrumentation.body))) return result;
-            DynamicApiMetadata metadata{};
-            metadata.argumentCount = method->instrumentedArguments;
-            auto moduleName = Utf8(method->moduleName), name = Utf8(method->name);
-            strncpy_s(metadata.module, moduleName.c_str(), _TRUNCATE);
-            strncpy_s(metadata.name, name.c_str(), _TRUNCATE);
-            auto parameters = method->decodedArguments ? method->parameters :
-                L"Raw CLR argument regions; " + method->parameters;
-            wcsncpy_s(metadata.parameters, parameters.c_str(), _TRUNCATE);
-            method->api = bridge_.registerApi(&metadata, method->layout.data(),
-                static_cast<uint32_t>(method->layout.size()));
+            method->api = RegisterMethod(*method, method->instrumentedArguments);
             if (!method->api) return E_OUTOFMEMORY;
             instrumentation.method = method.get();
             definitions_.push_back(std::move(method));
@@ -707,7 +713,7 @@ void Profiler::ObserveNativeCode(FunctionID function, ReJITID version)
     auto& known = entry.ranges;
     for (const auto& range : code)
     {
-        if (!range.size || std::any_of(known.begin(), known.end(), [&](const auto& item)
+        if (!range.size || std::ranges::any_of(known, [&](const auto& item)
             { return item.startAddress == range.startAddress && item.size == range.size; })) continue;
         known.push_back(range);
         bridge_.nativeCode(range.startAddress, range.size, TRUE);
@@ -771,20 +777,12 @@ UINT_PTR STDMETHODCALLTYPE Profiler::Map(FunctionID function, void* context, BOO
             auto method = std::make_unique<ManagedMethod>();
             if (ReadManagedMethod(self->information_.Get(), function, *method, self->classes_))
             {
-                DynamicApiMetadata metadata{};
-                metadata.argumentCount = method->decodedArguments ?
+                const auto argumentCount = method->decodedArguments ?
                     static_cast<uint32_t>(std::min<size_t>(method->arguments.size(), MaximumArguments)) :
                     RawArgumentCount;
-                auto module = Utf8(method->moduleName), name = Utf8(method->name);
                 method->nativeDelegate = method->name.starts_with(
                     L"System.Runtime.InteropServices.Marshal.GetDelegateForFunctionPointer(");
-                strncpy_s(metadata.module, module.c_str(), _TRUNCATE);
-                strncpy_s(metadata.name, name.c_str(), _TRUNCATE);
-                auto parameters = method->decodedArguments ? method->parameters :
-                    L"Raw CLR argument regions; " + method->parameters;
-                wcsncpy_s(metadata.parameters, parameters.c_str(), _TRUNCATE);
-                method->api = self->bridge_.registerApi(&metadata, method->layout.data(),
-                    static_cast<uint32_t>(method->layout.size()));
+                method->api = self->RegisterMethod(*method, argumentCount);
                 method->owner = self;
                 if (method->api)
                 {
@@ -1048,7 +1046,7 @@ void Profiler::CaptureAttached(ManagedMethod* method, const ManagedArgument* reg
     EndTop(phase == ManagedCallPhase::Tailcall ? Continuation : 0u, result);
 }
 
-void WINAPI AttachedManagedCall(ManagedMethod* method, const ManagedArgument* arguments, ManagedCallPhase phase)
+static void WINAPI AttachedManagedCall(ManagedMethod* method, const ManagedArgument* arguments, ManagedCallPhase phase)
 {
     auto owner = static_cast<Profiler*>(method->owner);
     auto depth = ManagedFrames.depth;
@@ -1179,10 +1177,7 @@ template<class Size> HRESULT Profiler::RelocateReferences(ULONG count, ObjectID 
         std::vector<Range> ranges;
         ranges.reserve(count);
         for (ULONG index = 0; index < count; ++index) ranges.push_back({before[index], after[index], bytes[index]});
-        std::sort(ranges.begin(), ranges.end(), [](const Range& left, const Range& right)
-        {
-            return left.before < right.before;
-        });
+        std::ranges::sort(ranges, {}, &Range::before);
         VisitOutputFrames([&](ManagedFrame& frame)
         {
             for (uint32_t parameter = 0; parameter < MaximumArguments; ++parameter)
@@ -1190,8 +1185,7 @@ template<class Size> HRESULT Profiler::RelocateReferences(ULONG count, ObjectID 
                 auto bit = uint32_t{1} << parameter;
                 if (!(frame.pendingMoveMask & bit)) continue;
                 auto value = frame.outputValues[parameter];
-                auto range = std::upper_bound(ranges.begin(), ranges.end(), value,
-                    [](uint64_t address, const Range& item) { return address < item.before; });
+                auto range = std::ranges::upper_bound(ranges, value, {}, &Range::before);
                 if (range == ranges.begin()) continue;
                 --range;
                 if (value - range->before >= range->bytes) continue;

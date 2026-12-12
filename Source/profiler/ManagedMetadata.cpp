@@ -65,7 +65,7 @@ constexpr std::pair<CorElementType, const wchar_t*> ManagedPrimitives[] = {
     {ELEMENT_TYPE_I, L"System.IntPtr"}, {ELEMENT_TYPE_U, L"System.UIntPtr"},
     {ELEMENT_TYPE_STRING, L"System.String"}, {ELEMENT_TYPE_OBJECT, L"System.Object"}};
 
-bool ReadPublicKeyToken(const void* publicKey, ULONG keyBytes, DWORD flags, uint64_t& token)
+static bool ReadPublicKeyToken(const void* publicKey, ULONG keyBytes, DWORD flags, uint64_t& token)
 {
     if (!publicKey) return false;
     if (flags & afPublicKey)
@@ -85,7 +85,7 @@ bool ReadPublicKeyToken(const void* publicKey, ULONG keyBytes, DWORD flags, uint
     return true;
 }
 
-std::wstring ManagedAssemblyIdentity(IMetaDataAssemblyImport* metadata, mdToken token)
+static std::wstring ManagedAssemblyIdentity(IMetaDataAssemblyImport* metadata, mdToken token)
 {
     wchar_t name[MetadataScopeNameCapacity]{}, locale[MetadataLocaleCapacity]{};
     ASSEMBLYMETADATA identity{};
@@ -205,9 +205,15 @@ ManagedClasses::Definition ManagedClasses::Named(ModuleID module, const wchar_t*
     ULONG length = 0;
     if (FAILED(metadata->GetFileProps(implementation, file, _countof(file), &length, nullptr, nullptr, nullptr)) ||
         !length || length > _countof(file)) return {};
+    return NamedInFile(found->second.assembly, file, name, depth);
+}
+
+ManagedClasses::Definition ManagedClasses::NamedInFile(AssemblyID assembly, const wchar_t* file,
+    const wchar_t* name, uint32_t depth)
+{
     ModuleID matched = 0;
     for (const auto& [candidate, entry] : modules_)
-        if (entry.assembly == found->second.assembly && !_wcsicmp(entry.name.c_str(), file))
+        if (entry.assembly == assembly && !_wcsicmp(entry.name.c_str(), file))
         {
             if (matched) return {};
             matched = candidate;
@@ -236,14 +242,7 @@ ManagedClasses::Definition ManagedClasses::Reference(ModuleID module, mdTypeRef 
     wchar_t file[MetadataScopeNameCapacity]{};
     if (FAILED(found->second.metadata->GetModuleRefProps(scope, file, _countof(file), &length)) ||
         !length || length > _countof(file)) return {};
-    ModuleID matched = 0;
-    for (const auto& [candidate, entry] : modules_)
-        if (entry.assembly == found->second.assembly && !_wcsicmp(entry.name.c_str(), file))
-        {
-            if (matched) return {};
-            matched = candidate;
-        }
-    return Named(matched, name, 0, depth + 1);
+    return NamedInFile(found->second.assembly, file, name, depth);
 }
 
 void ManagedClasses::Observe(ICorProfilerInfo2* profiler, ClassID type)
@@ -336,7 +335,7 @@ struct ManagedLayoutContext
     std::span<const ClassID> classArguments, methodArguments;
 };
 
-bool DecodeManagedMethod(IMetaDataImport* metadata, const std::wstring& path, mdMethodDef token,
+static bool DecodeManagedMethod(IMetaDataImport* metadata, const std::wstring& path, mdMethodDef token,
     ManagedMethod& method, std::vector<BYTE>* resultSignature, ManagedLayoutContext* context);
 
 class SignatureReader : public ManagedSignatureCursor
@@ -451,7 +450,7 @@ public:
             }
             type.name += L">";
             type.bytes = category == ELEMENT_TYPE_CLASS ? sizeof(void*) : 0;
-            if (std::all_of(arguments.begin(), arguments.end(), [](ClassID value) { return value != 0; }))
+            if (!std::ranges::contains(arguments, ClassID{0}))
                 if (auto identity = Resolve(token, arguments))
                     if (auto loaded = context_->reader.Type(identity, depth + 1); !loaded.name.empty())
                         type = std::move(loaded);
@@ -689,7 +688,7 @@ bool ReadManagedMethod(ICorProfilerInfo2* profiler, FunctionID function, Managed
     ManagedLayoutReader layouts{profiler, &classes};
     auto valueArguments = [&](std::span<const ClassID> arguments)
     {
-        return std::all_of(arguments.begin(), arguments.end(), [&](ClassID identity)
+        return std::ranges::all_of(arguments, [&](ClassID identity)
         {
             auto type = layouts.Type(identity);
             return type.element != ELEMENT_TYPE_END && type.element != ELEMENT_TYPE_CLASS &&
@@ -735,7 +734,7 @@ bool ReadManagedMethod(IMetaDataImport* metadata, const std::wstring& path, mdMe
     return DecodeManagedMethod(metadata, path, token, method, resultSignature, nullptr);
 }
 
-bool DecodeManagedMethod(IMetaDataImport* metadata, const std::wstring& path, mdMethodDef token,
+static bool DecodeManagedMethod(IMetaDataImport* metadata, const std::wstring& path, mdMethodDef token,
     ManagedMethod& method, std::vector<BYTE>* resultSignature, ManagedLayoutContext* context)
 {
     mdTypeDef declaringType = 0;
@@ -800,7 +799,7 @@ bool DecodeManagedMethod(IMetaDataImport* metadata, const std::wstring& path, md
         }
         method.name += overload + L")";
         method.parameters += L" -> " + method.result.name;
-        method.decodedArguments = std::all_of(method.arguments.begin(), method.arguments.end(),
+        method.decodedArguments = std::ranges::all_of(method.arguments,
             [](const ManagedType& value) { return value.bytes != 0; });
     }
     catch (const std::exception&)

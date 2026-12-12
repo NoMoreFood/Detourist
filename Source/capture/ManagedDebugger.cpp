@@ -1,7 +1,6 @@
 #include "ManagedAttach.h"
 #include "ManagedMetadata.h"
 #include "DebuggerCallbacks.h"
-#include "TransportPool.h"
 #include <metahost.h>
 #include <wrl/client.h>
 #include <detours.h>
@@ -18,7 +17,7 @@ namespace Detourist
 {
 using Microsoft::WRL::ComPtr;
 
-uintptr_t ContextIp(const CONTEXT& context)
+static uintptr_t ContextIp(const CONTEXT& context)
 {
 #ifdef _WIN64
     return context.Rip;
@@ -27,14 +26,14 @@ uintptr_t ContextIp(const CONTEXT& context)
 #endif
 }
 
-bool AtBreakpointAddress(const CONTEXT& context, CORDB_ADDRESS address)
+static bool AtBreakpointAddress(const CONTEXT& context, CORDB_ADDRESS address)
 {
     // The stopped instruction pointer can follow the one-byte breakpoint.
     auto ip = ContextIp(context);
     return ip == address || ip == address + 1;
 }
 
-uintptr_t ContextSp(const CONTEXT& context)
+static uintptr_t ContextSp(const CONTEXT& context)
 {
 #ifdef _WIN64
     return context.Rsp;
@@ -43,7 +42,7 @@ uintptr_t ContextSp(const CONTEXT& context)
 #endif
 }
 
-uint64_t ContextResult(const CONTEXT& context, CorElementType element)
+static uint64_t ContextResult(const CONTEXT& context, CorElementType element)
 {
 #ifdef _WIN64
     return element == ELEMENT_TYPE_R4 || element == ELEMENT_TYPE_R8 ? context.Xmm0.Low : context.Rax;
@@ -63,14 +62,14 @@ uint64_t ContextResult(const CONTEXT& context, CorElementType element)
 #endif
 }
 
-bool IsManagedReference(CorElementType element)
+static bool IsManagedReference(CorElementType element)
 {
     return element == ELEMENT_TYPE_CLASS || element == ELEMENT_TYPE_OBJECT || element == ELEMENT_TYPE_STRING ||
         element == ELEMENT_TYPE_ARRAY || element == ELEMENT_TYPE_SZARRAY;
 }
 
 class DebuggerReadCache;
-thread_local DebuggerReadCache* activeDebuggerReadCache = nullptr;
+static thread_local DebuggerReadCache* activeDebuggerReadCache = nullptr;
 
 // Batch debugger reads while the runtime is stopped; mutations and continuation discard the snapshot.
 class DebuggerReadCache
@@ -198,7 +197,8 @@ struct DebugSelection
     }
 };
 
-bool RecoverEntryContext(ICorDebugNativeFrame* frame, ICorDebugCode* code, const CONTEXT& stopped, CONTEXT& entry)
+static bool RecoverEntryContext(ICorDebugNativeFrame* frame, ICorDebugCode* code,
+    const CONTEXT& stopped, CONTEXT& entry)
 {
     // Optimized IL entry points can lack variable homes even when their prologue preserves every argument.
     CORDB_ADDRESS address = 0;
@@ -344,7 +344,6 @@ private:
     void Leave(DebugMethod* method, DWORD threadId, ICorDebugThread* thread, ICorDebugNativeFrame* frame,
         const CONTEXT& context);
     void EndTop(DWORD threadId, uint32_t flags);
-    void Publish(Event event, const std::vector<std::byte>& payload);
     void PublishMetadata(DebugMethod& method);
     bool WaitForResume();
     void Hold(Event& event, bool leaving);
@@ -360,6 +359,7 @@ private:
     std::atomic<bool> held_ = false;
     std::atomic<bool> closing_ = false;
     std::atomic<bool> exited_ = false;
+    DWORD processId_ = 0;
     bool legacy_ = false;
     std::recursive_mutex callbacks_;
     std::unordered_map<ICorDebugBreakpoint*, DebugStopPoint> points_;
@@ -376,14 +376,17 @@ private:
 HRESULT RuntimeDebugger::Initialize(DWORD processId, const std::wstring& runtime, bool legacy)
 {
     legacy_ = legacy;
+    processId_ = processId;
+
     // Use the debugger implementation that matches the runtime already loaded in the target.
     HRESULT result = S_OK;
     if (legacy)
     {
         auto directory = std::filesystem::path(runtime).parent_path();
-        auto runtimeModule = LoadLibraryExW(runtime.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
-        auto module = runtimeModule ? LoadLibraryExW((directory / L"mscordbi.dll").c_str(), nullptr,
-            LOAD_WITH_ALTERED_SEARCH_PATH) : nullptr;
+        constexpr auto flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32 |
+            LOAD_LIBRARY_REQUIRE_SIGNED_TARGET;
+        auto runtimeModule = LoadLibraryExW(runtime.c_str(), nullptr, flags);
+        auto module = runtimeModule ? LoadLibraryExW((directory / L"mscordbi.dll").c_str(), nullptr, flags) : nullptr;
         auto create = module ? reinterpret_cast<HRESULT(STDAPICALLTYPE*)(int, IUnknown**)>(
             GetProcAddress(module, "CreateCordbObject")) : nullptr;
         if (!create) return HRESULT_FROM_WIN32(GetLastError());
@@ -530,8 +533,7 @@ HRESULT RuntimeDebugger::LoadModule(ICorDebugAppDomain* domain, ICorDebugModule*
                                         (!isValueType || (attributes & mdStatic)) &&
                                         (resultType.element == ELEMENT_TYPE_VOID || resultType.bytes ||
                                             method->resultTypeIndex != UINT32_MAX) &&
-                                        std::all_of(method->metadata.arguments.begin(),
-                                            method->metadata.arguments.end(),
+                                        std::ranges::all_of(method->metadata.arguments,
                                             [](const ManagedType& value) { return value.bytes != 0; });
                                     method->instance = !(attributes & mdStatic);
                                     method->classParameters = classParameters;
@@ -648,7 +650,7 @@ void RuntimeDebugger::InstallNativeCode(DebugMethod* method, ICorDebugCode* code
 void RuntimeDebugger::Snapshot(uint32_t parameter, ValueKind kind, const void* data, uint64_t size, bool readable,
     uint32_t stride)
 {
-    const auto capacity = transport_.Header()->payloadCapacity;
+    const auto capacity = transport_.PayloadCapacity();
     if (payload_.size() + sizeof(Value) > capacity) return;
     auto count = static_cast<uint32_t>(std::min<uint64_t>(size, limit_));
     count = std::min(count, capacity - static_cast<uint32_t>(payload_.size()) - static_cast<uint32_t>(sizeof(Value)));
@@ -763,19 +765,6 @@ void RuntimeDebugger::ReadValue(uint32_t parameter, ICorDebugValue* value, uint6
     Snapshot(parameter, ValueKind::Bytes, scratch_.data(), size, SUCCEEDED(result) && read == scratch_.size());
 }
 
-void RuntimeDebugger::Publish(Event event, const std::vector<std::byte>& payload)
-{
-    if (auto slot = transport_.Acquire())
-    {
-        auto available = EnsureSlotPayload(slot, transport_.Header(), static_cast<uint32_t>(payload.size()));
-        auto bytes = std::min<uint32_t>(static_cast<uint32_t>(payload.size()), available);
-        event.payloadBytes = bytes;
-        slot->event = event;
-        if (bytes) memcpy(Transport::Payload(slot), payload.data(), bytes);
-        transport_.Publish(slot);
-    }
-}
-
 void RuntimeDebugger::PublishMetadata(DebugMethod& method)
 {
     if (method.published) return;
@@ -790,11 +779,11 @@ void RuntimeDebugger::PublishMetadata(DebugMethod& method)
     Event event{};
     event.kind = EventKind::ApiMetadata;
     event.api = static_cast<Api>(method.metadata.api);
-    event.processId = transport_.Header()->processId;
+    event.processId = processId_;
     event.timestamp = Clock();
     std::vector<std::byte> payload(sizeof(metadata));
     memcpy(payload.data(), &metadata, sizeof(metadata));
-    Publish(event, payload);
+    transport_.Publish(event, payload);
     method.published = true;
     InterlockedIncrement(reinterpret_cast<volatile LONG*>(&transport_.Header()->managedApiCount));
 }
@@ -1036,14 +1025,14 @@ void RuntimeDebugger::Enter(DebugMethod* method, ICorDebugThread* thread, ICorDe
     PublishMetadata(*method);
     call.event.kind = EventKind::Enter;
     call.event.api = static_cast<Api>(method->metadata.api);
-    call.event.processId = header->processId;
+    call.event.processId = processId_;
     call.event.threadId = threadId;
     call.event.callId = InterlockedIncrement64(&header->nextCallId);
     call.event.timestamp = Clock();
     call.event.depth = static_cast<uint32_t>(calls.size() - 1);
     if (calls.size() > 1) call.event.parentId = calls[calls.size() - 2].event.callId;
     InterlockedIncrement64(&header->recordingCalls);
-    limit_ = header->bufferLimit;
+    limit_ = std::min(header->bufferLimit, MaximumBufferLimit);
 
     // Resolve return parameters and the shared-code context argument from this invocation's instantiation.
     bool entryValuesKnown = nativeEntry && method->entryAbiKnown;
@@ -1127,7 +1116,7 @@ void RuntimeDebugger::Enter(DebugMethod* method, ICorDebugThread* thread, ICorDe
             DebuggerReadCache::Invalidate();
         }
     Hold(call.event, false);
-    Publish(call.event, payload_);
+    transport_.Publish(call.event, payload_);
 }
 
 void RuntimeDebugger::EndTop(DWORD threadId, uint32_t flags)
@@ -1147,7 +1136,7 @@ void RuntimeDebugger::EndTop(DWORD threadId, uint32_t flags)
         call.event.kind = EventKind::Leave;
         call.event.timestamp = Clock();
         call.event.flags |= flags;
-        Publish(call.event, payload_);
+        transport_.Publish(call.event, payload_);
         InterlockedDecrement64(&transport_.Header()->recordingCalls);
     }
     calls.pop_back();
@@ -1167,7 +1156,7 @@ void RuntimeDebugger::Leave(DebugMethod* method, DWORD threadId, ICorDebugThread
         auto& call = calls.back();
         if (call.event.callId)
         {
-            limit_ = transport_.Header()->bufferLimit;
+            limit_ = std::min(transport_.Header()->bufferLimit, MaximumBufferLimit);
             ComPtr<ICorDebugNativeFrame> native = frame;
             auto resolveFrame = [&]()
             {
@@ -1289,7 +1278,7 @@ HRESULT RuntimeDebugger::Breakpoint(ICorDebugAppDomain* domain, ICorDebugThread*
         auto point = points_.find(breakpoint);
         if (!closing_ && point != points_.end())
         {
-            DebuggerReadCache cache(transport_.Header()->processId);
+            DebuggerReadCache cache(processId_);
             auto method = point->second.method;
             auto leaving = point->second.leaving;
             DWORD threadId = 0;
