@@ -17,8 +17,8 @@ FetchContent_Declare(detours
     URL_HASH SHA256=fef0b17c5c3c9356fb8ba7366a3b196149daadd131fb6a92abeda1cb4d3b9b85
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_Declare(sqlite
-    URL https://www.sqlite.org/2026/sqlite-amalgamation-3540100.zip
-    URL_HASH SHA256=0a9c8e34352dad46006aa82836d5383bff9dc6bc9ce5a60553c05aa30e6ad1f9
+    URL https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip
+    URL_HASH SHA256=c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_Declare(phnt
     URL https://codeload.github.com/winsiderss/phnt/zip/53fbbdc5b5d2b08761db1c7b26bfa8c820924356
