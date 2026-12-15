@@ -1235,9 +1235,13 @@ int wmain(int argc, wchar_t** argv)
         RoUninitialize();
         return valid ? 0 : 1;
     }
-    if (argc == 2 && !wcscmp(argv[1], L"--abi-only"))
+
+    // The desktop inspector needs automation metadata and typed results from a single capture.
+    const bool inspect = argc == 2 && !wcscmp(argv[1], L"--com-inspection");
+    if (inspect || (argc == 2 && !wcscmp(argv[1], L"--abi-only")))
     {
         auto valid = CustomWorkload();
+        if (inspect) valid &= DispatchWorkload();
         RoUninitialize();
         return valid ? 0 : 1;
     }

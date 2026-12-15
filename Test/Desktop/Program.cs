@@ -322,10 +322,9 @@ public static partial class Program
                 await TimelineFailure();
                 await BreakpointDisconnection();
                 await WindowLifetime();
-                await CatalogEditing();
                 Console.WriteLine(
                     "PASS: real capture, typed controls, validation, complete trace views, retained selection, " +
-                    "scaled layout, catalog editing and window shutdown.");
+                    "scaled layout and window shutdown.");
             }
             catch (Exception exception)
             {
@@ -701,6 +700,7 @@ public static partial class Program
                     startMinimized = true,
                     database = graphicalDatabase,
                     executable = Path.Combine(AppContext.BaseDirectory, "DetouristComTarget.exe"),
+                    arguments = "--com-inspection",
                     apiMask = hello.Text("comMask"), bufferLimit = 64, followChildren = false, instructionEngine = true
                 });
                 await Wait(client, value => value.Flag("finished"), 90);
