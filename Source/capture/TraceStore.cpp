@@ -1173,20 +1173,23 @@ bool HasProcessIndex(sqlite3* raw)
 }
 
 // Columns and joins shared by page, detail and view queries; ?11 supplies the unclassified category.
-std::string CallSelect(bool payload, bool summary, bool threadDelta, bool processIndexed, const std::string& marks)
+std::string CallSelect(bool payload, bool summary, bool threadDelta, bool processIndexed, const std::string& marks,
+    int64_t bound)
 {
     // Find predecessor timestamps before applying display filters, keeping deltas stable.
     std::string sql = "SELECT c.target,c.id,t.pid,c.tid,c.api,c.started,c.ended,c.result,c.error,c.flags,c.arguments,";
-    sql += payload ? "c.input,c.output," : summary ? "substr(c.input,1,768),substr(c.output,1,768)," : "NULL,NULL,";
-    if (threadDelta)
-        sql += "c.started-(SELECT p.started FROM calls p WHERE p.target=c.target AND p.tid=c.tid "
-            "AND (p.started,p.id)<(c.started,c.id) ORDER BY p.started DESC,p.id DESC LIMIT 1),";
-    else if (processIndexed)
-        sql += "c.started-(SELECT p.started FROM calls p WHERE p.target=c.target "
-            "AND (p.started,p.id)<(c.started,c.id) ORDER BY p.started DESC,p.id DESC LIMIT 1),";
+    if (summary && !payload)
+        sql += std::format("substr(c.input,1,{0}),substr(c.output,1,{0}),", SummaryPayloadBytes);
+    else sql += payload ? "c.input,c.output," : "NULL,NULL,";
+    sql += "c.started-(SELECT p.started FROM calls p WHERE ";
+    if (bound != INT64_MAX) sql += "+p.rowid<=" + std::to_string(bound) + " AND ";
+    if (threadDelta || processIndexed)
+    {
+        if (threadDelta) sql += "p.tid=c.tid AND ";
+        sql += "p.target=c.target AND (p.started,p.id)<(c.started,c.id) ORDER BY p.started DESC,p.id DESC LIMIT 1),";
+    }
     else
-        sql += "c.started-(SELECT p.started FROM calls p WHERE +p.target=c.target "
-            "AND (p.started,p.target,p.id)<(c.started,c.target,c.id) "
+        sql += "+p.target=c.target AND (p.started,p.target,p.id)<(c.started,c.target,c.id) "
             "ORDER BY p.started DESC,p.target DESC,p.id DESC LIMIT 1),";
     sql += "c.caller,COALESCE(d.module,a.module,''),"
         "COALESCE(d.name,a.name,'Unknown API'),COALESCE(d.parameters,a.parameters,''),"

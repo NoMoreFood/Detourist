@@ -213,7 +213,7 @@ TraceView::TraceView(const std::wstring& path, const ViewQuery& query) : databas
     ReadTransaction transaction(database_.get());
     LoadModules();
     order_ = query.order;
-    thread_ = query.thread;
+    threadDelta_ = query.thread != 0;
     filter_ = Compile(query, 0);
     viewPatterns_ = textPatterns_.size();
     viewRanges_ = ranges_.size();
@@ -261,19 +261,22 @@ bool ApplicationModule(const std::string& path)
     return !runtime && !normalized.starts_with(windows) && normalized.find(":\\windows\\") != 1;
 }
 
+std::string TraceView::Filter::Indexed(bool snapshot) const
+{
+    // A pending failure can leave the failure index before the next view update.
+    if (!failuresOnly) return indexed;
+    return indexed + (snapshot ? " AND (snapshot_flags(c.rowid,c.flags)" : " AND (c.flags") +
+        " & " + std::to_string(Failed) + ") != 0";
+}
+
 TraceView::Filter TraceView::Compile(const ViewQuery& query, size_t slot)
 {
     Filter filter;
     filter.category = query.category;
+    filter.failuresOnly = query.failuresOnly;
     filter.returnDependent = query.failuresOnly;
-    if (query.target)
-    {
-        const bool indexedTarget = query.thread || HasProcessIndex(database_.get());
-        filter.indexed += (indexedTarget ? " AND c.target=" : " AND +c.target=") + std::to_string(query.target);
-    }
     if (query.thread) filter.indexed += " AND c.tid=" + std::to_string(query.thread);
     std::string residual;
-    if (query.failuresOnly) filter.indexed += " AND (c.flags & " + std::to_string(Failed) + ") != 0";
 
     // Spaces separate terms; quotes keep spaces inside one term.
     std::vector<std::string> terms(1);
@@ -290,7 +293,7 @@ TraceView::Filter TraceView::Compile(const ViewQuery& query, size_t slot)
     if (quoted) throw std::runtime_error("Filter has an unmatched quote.");
     static constexpr std::string_view keys[] = {"tid", "pid", "id", "result", "error", "depth", "caller", "text",
         "arg", "duration", "adjusted", "module", "name", "value", "from", "after", "before", "under", "parent"};
-    for (auto term : terms)
+    for (auto& term : terms)
     {
         if (term.empty()) continue;
         bool negated = term.size() > 1 && term[0] == '-';
@@ -347,48 +350,42 @@ TraceView::Filter TraceView::Compile(const ViewQuery& query, size_t slot)
             clause = "has_text(c.input,c.output," + std::to_string(textPatterns_.size()) + ")";
             textPatterns_.emplace_back(std::move(narrow), Lower(wide));
         }
-        else if (key == "duration" || key == "adjusted")
+        else if (key == "duration" || key == "adjusted" || key == "after" || key == "before")
         {
-            // Durations accept us, ms or s and compare against returned calls only.
+            // Capture times default to seconds and durations to microseconds.
+            bool time = key == "after" || key == "before";
             double amount = 0;
             auto parsed = std::from_chars(value.data(), value.data() + value.size(), amount);
             std::string_view unit(parsed.ptr, value.data() + value.size() - parsed.ptr);
-            double units = unit.empty() || unit == "us" ? 1000000 : unit == "ms" ? 1000 : unit == "s" ? 1 : 0;
+            if (unit.empty()) unit = time ? "s" : "us";
+            double units = unit == "us" ? 1000000 : unit == "ms" ? 1000 : unit == "s" ? 1 : 0;
             auto frequency = static_cast<double>(page_.frequency);
             auto ticks = units ? std::round(amount * frequency / units) : 0;
-            if (parsed.ec != std::errc{} || operation == ':' || !units || amount < 0 ||
+            if (parsed.ec != std::errc{} || (!time && operation == ':') || !units || amount < 0 ||
                 !std::isfinite(ticks) || ticks >= static_cast<double>(INT64_MAX))
-                throw std::runtime_error("Filter term '" + key + "' uses >N or <N with us, ms or s.");
+                throw std::runtime_error("Filter term '" + key + (time ?
+                    "' expects seconds since the capture started." : "' uses >N or <N with us, ms or s."));
 
-            // Compare the nearest tick in the supplied unit so an exact decimal boundary stays exclusive.
+            // Compare in the supplied unit to keep exact boundaries and round fractional ticks toward the match.
             auto boundary = ticks * units / frequency;
-            if (operation == '<' && boundary < amount) ++ticks;
-            if (operation == '>' && boundary > amount) --ticks;
-            clause = std::string(key == "adjusted" ? "c.adjusted_duration IS NOT NULL AND c.adjusted_duration" :
-                "c.ended IS NOT NULL AND c.ended-c.started") +
-                std::string(1, operation) +
-                std::to_string(static_cast<int64_t>(ticks));
-        }
-        else if (key == "after" || key == "before")
-        {
-            // Times count from the start of the capture in seconds, or in ms or us when suffixed.
-            double amount = 0;
-            auto parsed = std::from_chars(value.data(), value.data() + value.size(), amount);
-            std::string_view unit(parsed.ptr, value.data() + value.size() - parsed.ptr);
-            double scale = unit.empty() || unit == "s" ? 1 : unit == "ms" ? 0.001 : unit == "us" ? 0.000001 : 0;
-            auto ticks = amount * scale * static_cast<double>(page_.frequency);
-            ticks = key == "after" ? std::floor(ticks) : std::ceil(ticks);
-            if (parsed.ec != std::errc{} || !scale || amount < 0 || !std::isfinite(ticks) ||
-                ticks >= static_cast<double>(INT64_MAX) ||
-                page_.startClock > INT64_MAX - static_cast<int64_t>(ticks))
-                throw std::runtime_error("Filter term '" + key + "' expects seconds since the capture started.");
-            clause = (key == "after" ? "c.started>=" : "c.started<=") +
-                std::to_string(page_.startClock + static_cast<int64_t>(ticks));
-            if (!negated)
+            auto limit = static_cast<int64_t>(ticks);
+            bool roundUp = key == "after" || operation == '<';
+            if (roundUp && boundary < amount) ++limit;
+            if (!roundUp && boundary > amount) --limit;
+            if (time)
             {
-                filter.indexed += " AND " + clause;
-                continue;
+                if (page_.startClock > INT64_MAX - limit)
+                    throw std::runtime_error("Filter term '" + key + "' expects seconds since the capture started.");
+                clause = (key == "after" ? "c.started>=" : "c.started<=") + std::to_string(page_.startClock + limit);
+                if (!negated)
+                {
+                    filter.indexed += " AND " + clause;
+                    continue;
+                }
             }
+            else
+                clause = std::string(key == "adjusted" ? "c.adjusted_duration IS NOT NULL AND c.adjusted_duration" :
+                    "c.ended IS NOT NULL AND c.ended-c.started") + operation + std::to_string(limit);
         }
         else if (key == "under" || key == "parent")
         {
@@ -463,26 +460,18 @@ TraceView::Filter TraceView::Compile(const ViewQuery& query, size_t slot)
         else
         {
             // Each remaining key accepts alternatives separated by '|'.
-            auto alternatives = SplitAlternatives(value);
-            if (key == "tid" && !negated && alternatives.size() == 1 && !query.thread && !slot)
+            if (key == "tid" && !negated && !query.thread && !slot && !value.contains('|'))
             {
-                // A thread owned by one process is read through the per-thread time index.
-                auto thread = FilterNumber(alternatives[0], key);
-                Statement owners(database_.get(), "SELECT target FROM threads WHERE tid=?1 AND (?2=0 OR target=?2)");
-                owners.Bind(thread, query.target);
-                std::vector<int64_t> targets;
-                while (owners.Next())
-                    targets.push_back(sqlite3_column_int64(owners.value, 0));
-                if (targets.size() == 1 && thread <= MAXDWORD)
-                {
-                    filter.indexed += " AND c.target=" + std::to_string(targets[0]) + " AND c.tid=" +
-                        std::to_string(thread);
-                    thread_ = static_cast<uint32_t>(thread);
-                    continue;
-                }
+                // A thread ID can acquire another owner as child processes join the capture.
+                auto thread = std::to_string(FilterNumber(value, key));
+                threadDelta_ = true;
+                filter.indexed += " AND c.tid=" + thread;
+                if (!query.target)
+                    threadOwnerSql_ = "SELECT min(target) FROM threads WHERE tid=" + thread + " HAVING count(*)=1";
+                continue;
             }
             bool expression = key == "result" || key == "arg" || key == "value";
-            for (const auto& alternative : alternatives)
+            for (const auto& alternative : SplitAlternatives(value))
             {
                 auto number = FilterNumber(alternative, key);
                 auto literal = std::to_string(static_cast<int64_t>(number));
@@ -495,21 +484,22 @@ TraceView::Filter TraceView::Compile(const ViewQuery& query, size_t slot)
             }
             if (key == "pid")
             {
-                // Process identifiers resolve to targets once; the unary plus keeps the time-ordered index.
-                Statement processes(database_.get(), ("SELECT id FROM targets WHERE pid IN (" + clause + ")").c_str());
-                clause = "0";
-                while (processes.Next())
-                    clause += "," + std::to_string(sqlite3_column_int64(processes.value, 0));
-                clause = "+c.target IN (" + clause + ")";
+                // Resolve processes once per statement, including children added during capture.
+                clause = "+c.target IN (SELECT id FROM targets WHERE pid IN (" + clause + "))";
             }
             else if (!expression) clause = "+c." + key + " IN (" + clause + ")";
         }
         residual += std::string(negated ? " AND NOT (" : " AND (") + clause + ")";
     }
+    if (query.target)
+    {
+        const bool indexedTarget = threadDelta_ || HasProcessIndex(database_.get());
+        filter.indexed += (indexedTarget ? " AND c.target=" : " AND +c.target=") + std::to_string(query.target);
+    }
     if (!filter.apiTerms.empty() || filter.category >= 0)
         residual += " AND api_match(" + std::to_string(slot) + ",c.target,c.api)";
     if (!residual.empty()) filter.residual = residual.substr(5);
-    filter.where = filter.indexed + (filter.residual.empty() ? "" : " AND (" + filter.residual + ")");
+    filter.where = filter.Indexed(false) + (filter.residual.empty() ? "" : " AND (" + filter.residual + ")");
     return filter;
 }
 
@@ -614,10 +604,18 @@ void TraceView::Mark(const std::vector<std::string>& filters)
     LoadApis();
     if (!pending_.empty() && !marks_.empty())
     {
-        Statement marked(database_.get(), ("SELECT " + markSql_ + " FROM calls c WHERE c.rowid=?1").c_str());
+        // Evaluate new rules against the published return values even if the writer has completed the call.
+        Statement marked(database_.get(), ("SELECT " + markSql_ + " FROM (SELECT target,id,tid,api,started,parent,"
+            "depth,caller,arguments,input,module_epoch,started+nullif(?2,-1) AS ended,"
+            "nullif(?3,-1) AS adjusted_duration,?4 AS result,?5 AS error,?6 AS output FROM calls WHERE rowid=?1) c")
+            .c_str());
         for (auto& call : pending_)
         {
-            marked.Bind(call.row);
+            marked.Bind(call.row, call.duration, call.adjustedDuration, call.result, call.error);
+            if (!call.hasResult) sqlite3_bind_null(marked.value, 4);
+            if (!call.hasError) sqlite3_bind_null(marked.value, 5);
+            SqlCheck(sqlite3_bind_blob64(marked.value, 6, call.output.data(), call.output.size(), SQLITE_STATIC),
+                database_.get());
             if (marked.Next())
                 call.marks = static_cast<uint32_t>(sqlite3_column_int(marked.value, 0));
             marked.Reset();
@@ -635,13 +633,14 @@ std::string TraceView::SnapshotResidual() const
 std::string TraceView::SnapshotWhere() const
 {
     auto residual = SnapshotResidual();
-    return filter_.indexed + (residual.empty() ? "" : " AND (" + residual + ")");
+    return filter_.Indexed(pendingFailure_) + (residual.empty() ? "" : " AND (" + residual + ")");
 }
 
 std::string TraceView::ScanSql(const std::string& range) const
 {
     // Calls on the heartbeat surface even when filtered out, bounding the work hidden inside one step.
     std::string heartbeat = "(c.rowid & 4095)=0";
+    auto indexed = filter_.Indexed(pendingFailure_);
     auto residual = SnapshotResidual();
     auto matched = residual.empty() ? std::string("1") :
         "CASE WHEN " + heartbeat + " THEN (" + residual + ") ELSE 1 END";
@@ -651,12 +650,16 @@ std::string TraceView::ScanSql(const std::string& range) const
         std::string ended = pending_.empty() ? "c.ended" : "snapshot_ended(c.rowid,c.ended)";
         return "SELECT c.rowid," + ended + "-c.started,0," + matched +
             " FROM calls c NOT INDEXED WHERE c.rowid>?2 AND c.rowid<=?1 AND " + ended + " IS NOT NULL" +
-            filter_.indexed + where;
+            indexed + where;
     }
+
+    // A single owner permits an ordered thread-index scan without sorting the matches for every slice.
+    if (!threadOwnerSql_.empty())
+        if (auto owner = Scalar(threadOwnerSql_.c_str())) indexed += " AND c.target=" + std::to_string(*owner);
 
     // The unary plus keeps the snapshot bound from displacing the time-ordered index.
     std::string direction = order_ == ViewOrder::Oldest ? "" : " DESC";
-    return "SELECT c.started,c.target,c.id," + matched + ",c.rowid FROM calls c WHERE +c.rowid<=?1" + filter_.indexed +
+    return "SELECT c.started,c.target,c.id," + matched + ",c.rowid FROM calls c WHERE +c.rowid<=?1" + indexed +
         range + where + " ORDER BY c.started" + direction + ",c.target" + direction + ",c.id" + direction;
 }
 
@@ -772,15 +775,17 @@ void TraceView::Snapshot()
     hasEdge_ = edge.Next();
     if (hasEdge_) edge_ = ColumnKey(edge.value);
     pending_.clear();
+    pendingFailure_ = false;
     Statement pending(database_.get(), ("SELECT c.rowid,c.started,c.target,c.id,c.ended,c.adjusted_duration,"
-        "c.result,c.error,c.flags,(1=1" + filter_.where + ")," + markSql_ + " FROM calls c "
+        "c.result,c.error,c.flags,(1=1" + filter_.where + ")," + markSql_ + ",c.output FROM calls c "
         "WHERE (c.ended IS NULL OR (c.flags & " + std::to_string(AsyncPending) +
         ")!=0) AND (c.flags & " + std::to_string(Continuation) + ")=0 AND +c.rowid<=?1").c_str());
     pending.Bind(bound_);
     TraceReadBudget budget;
     while (pending.Next())
     {
-        budget.Take(sizeof(PendingCall));
+        auto size = static_cast<size_t>(sqlite3_column_bytes(pending.value, 11));
+        budget.Take(sizeof(PendingCall) + size);
         auto key = ColumnKey(pending.value, 1);
         auto duration = sqlite3_column_type(pending.value, 4) == SQLITE_NULL ? -1 :
             sqlite3_column_int64(pending.value, 4) - std::get<0>(key);
@@ -791,21 +796,18 @@ void TraceView::Snapshot()
             static_cast<uint32_t>(sqlite3_column_int(pending.value, 7)),
             static_cast<uint32_t>(sqlite3_column_int(pending.value, 8)),
             static_cast<uint32_t>(sqlite3_column_int(pending.value, 10)),
-            sqlite3_column_int(pending.value, 9) != 0});
+            sqlite3_column_int(pending.value, 9) != 0,
+            sqlite3_column_type(pending.value, 6) != SQLITE_NULL,
+            sqlite3_column_type(pending.value, 7) != SQLITE_NULL, {}});
+        auto& call = pending_.back();
+        pendingFailure_ |= call.matched && (call.flags & Failed);
+        if (size)
+        {
+            auto bytes = static_cast<const std::byte*>(sqlite3_column_blob(pending.value, 11));
+            call.output.assign(bytes, bytes + size);
+        }
     }
     std::ranges::sort(pending_, {}, &PendingCall::row);
-}
-
-void TraceView::ApplyPending(CallRow& row) const
-{
-    auto found = FindPending(row.row);
-    if (!found) return;
-    row.duration = found->duration;
-    row.adjustedDuration = found->adjustedDuration;
-    row.result = found->result;
-    row.error = found->error;
-    row.flags = found->flags;
-    row.marks = found->marks;
 }
 
 bool TraceView::Extend(bool includeNew)
@@ -956,68 +958,62 @@ bool TraceView::Extend(bool includeNew)
     return true;
 }
 
-std::vector<CallRow> TraceView::Fetch(const std::vector<int64_t>& identifiers, bool includeSummary)
-{
-    // Reuse one row lookup and build the requested order without an intermediate table of calls.
-    std::vector<CallRow> rows;
-    if (identifiers.empty()) return rows;
-    ReadTransaction transaction(database_.get());
-    rows.reserve(identifiers.size());
-    TraceReadBudget budget;
-    Statement calls(database_.get(), (CallSelect(false, includeSummary, thread_ != 0,
-        HasProcessIndex(database_.get()), markSql_) + "WHERE c.rowid=?1").c_str());
-    sqlite3_bind_int(calls.value, 11, static_cast<int>(ApiCategory::Unclassified));
-    for (auto identifier : identifiers)
-    {
-        calls.Bind(identifier);
-        if (calls.Next())
-        {
-            rows.push_back(ReadCall(database_.get(), calls.value, false, budget));
-            ApplyPending(rows.back());
-            ResolveCaller(modules_, rows.back());
-        }
-        calls.Reset();
-    }
-    return rows;
-}
-
 std::vector<CallRow> TraceView::Rows(uint64_t index, uint32_t limit, bool includeSummary)
 {
     if (index >= count_ || !limit) return {};
     limit = static_cast<uint32_t>(std::min<uint64_t>(limit, count_ - index));
-    if (order_ == ViewOrder::Slowest || stride_ == 1)
-    {
-        std::vector<int64_t> identifiers;
-        identifiers.reserve(limit);
-        for (uint64_t position = index; position < index + limit; ++position)
-            identifiers.push_back(order_ == ViewOrder::Slowest ? slowest_[static_cast<size_t>(position)].second :
-                checkpoints_[static_cast<size_t>(position)].row);
-        return Fetch(identifiers, includeSummary);
-    }
-
-    // Seek to the nearest checkpoint at or before the index, then skip the remainder of its gap.
     ReadTransaction transaction(database_.get());
-    auto next = std::ranges::upper_bound(checkpoints_, index, {}, &Checkpoint::index);
-    bool seek = next != checkpoints_.begin();
-    std::string direction = order_ == ViewOrder::Oldest ? "" : " DESC";
-    auto sql = CallSelect(false, includeSummary, thread_ != 0, HasProcessIndex(database_.get()), markSql_) +
-        "WHERE +c.rowid<=?1" + SnapshotWhere();
-    if (seek) sql += order_ == ViewOrder::Oldest ? " AND (c.started,c.target,c.id)>=(?2,?3,?4)" :
-        " AND (c.started,c.target,c.id)<=(?2,?3,?4)";
-    sql += " ORDER BY c.started" + direction + ",c.target" + direction + ",c.id" + direction + " LIMIT ?8 OFFSET ?9";
-    Statement calls(database_.get(), sql.c_str());
-    calls.Bind(bound_);
-    if (seek) BindKey(calls.value, 2, (next - 1)->key);
-    sqlite3_bind_int64(calls.value, 8, limit);
-    sqlite3_bind_int64(calls.value, 9, static_cast<int64_t>(index - (seek ? (next - 1)->index : 0)));
-    sqlite3_bind_int(calls.value, 11, static_cast<int>(ApiCategory::Unclassified));
+    auto sql = CallSelect(false, includeSummary, threadDelta_, HasProcessIndex(database_.get()), markSql_, bound_);
     std::vector<CallRow> rows;
     rows.reserve(limit);
     TraceReadBudget budget;
-    while (calls.Next()) rows.push_back(ReadCall(database_.get(), calls.value, false, budget));
+    if (order_ == ViewOrder::Slowest || stride_ == 1)
+    {
+        // Reuse one lookup for calls whose identities are known in display order.
+        Statement calls(database_.get(), (sql + "WHERE c.rowid=?1").c_str());
+        sqlite3_bind_int(calls.value, 11, static_cast<int>(ApiCategory::Unclassified));
+        for (auto position = static_cast<size_t>(index); position < index + limit; ++position)
+        {
+            calls.Bind(order_ == ViewOrder::Slowest ? slowest_[position].second : checkpoints_[position].row);
+            if (calls.Next()) rows.push_back(ReadCall(database_.get(), calls.value, false, budget));
+            calls.Reset();
+        }
+    }
+    else
+    {
+        // Seek to the nearest checkpoint at or before the index, then skip the remainder of its gap.
+        auto next = std::ranges::upper_bound(checkpoints_, index, {}, &Checkpoint::index);
+        bool seek = next != checkpoints_.begin();
+        std::string direction = order_ == ViewOrder::Oldest ? "" : " DESC";
+        sql += "WHERE +c.rowid<=?1" + SnapshotWhere();
+        if (seek) sql += order_ == ViewOrder::Oldest ? " AND (c.started,c.target,c.id)>=(?2,?3,?4)" :
+            " AND (c.started,c.target,c.id)<=(?2,?3,?4)";
+        sql += " ORDER BY c.started" + direction + ",c.target" + direction + ",c.id" + direction +
+            " LIMIT ?8 OFFSET ?9";
+        Statement calls(database_.get(), sql.c_str());
+        calls.Bind(bound_);
+        if (seek) BindKey(calls.value, 2, (next - 1)->key);
+        sqlite3_bind_int64(calls.value, 8, limit);
+        sqlite3_bind_int64(calls.value, 9, static_cast<int64_t>(index - (seek ? (next - 1)->index : 0)));
+        sqlite3_bind_int(calls.value, 11, static_cast<int>(ApiCategory::Unclassified));
+        while (calls.Next()) rows.push_back(ReadCall(database_.get(), calls.value, false, budget));
+    }
+
+    // A completion can replace both the return fields and the output shown in the call summary.
     for (auto& row : rows)
     {
-        ApplyPending(row);
+        if (auto call = FindPending(row.row))
+        {
+            row.duration = call->duration;
+            row.adjustedDuration = call->adjustedDuration;
+            row.result = call->result;
+            row.error = call->error;
+            row.flags = call->flags;
+            row.marks = call->marks;
+            if (includeSummary)
+                row.output.assign(call->output.begin(),
+                    call->output.begin() + std::min(call->output.size(), SummaryPayloadBytes));
+        }
         ResolveCaller(modules_, row);
     }
     return rows;
@@ -1061,15 +1057,9 @@ int64_t TraceView::Locate(int64_t target, uint64_t callId)
         return !complete_ || found == slowest_.end() ? -1 : found - slowest_.begin();
     }
     Key key{sqlite3_column_int64(call.value, 0), target, callId};
-    if (stride_ == 1)
-    {
-        auto rank = Rank(key);
-        return rank < checkpoints_.size() && checkpoints_[static_cast<size_t>(rank)].key == key ?
-            static_cast<int64_t>(rank) : -1;
-    }
 
-    // An unfinished scan has ranked only the calls ahead of its last checkpoint.
-    if (!complete_ && (checkpoints_.empty() || !Before(key, checkpoints_.back().key))) return -1;
+    // Every match through the last scanned key is listed, including rows past a sparse checkpoint.
+    if (!complete_ && (!hasScanKey_ || Before(scanKey_, key))) return -1;
     return static_cast<int64_t>(Rank(key));
 }
 
@@ -1243,16 +1233,18 @@ TraceView::Density TraceView::Timeline(uint32_t buckets, uint32_t budgetMillisec
 {
     // The strip spans the whole capture so positions stay comparable from one filter to the next.
     Density density;
-    if (order_ == ViewOrder::Slowest || !buckets || checkpoints_.empty()) return density;
+    if (order_ == ViewOrder::Slowest || !buckets || !count_ || checkpoints_.empty()) return density;
     ReadTransaction transaction(database_.get());
     {
-        Statement first(database_.get(), "SELECT min(started) FROM calls");
+        Statement first(database_.get(), "SELECT min(started) FROM calls WHERE +rowid<=?1");
+        first.Bind(bound_);
         if (!first.Next() || sqlite3_column_type(first.value, 0) == SQLITE_NULL)
             return density;
         density.begin = sqlite3_column_int64(first.value, 0);
     }
-    density.end = std::max({hasEdge_ ? std::get<0>(edge_) : density.begin, std::get<0>(checkpoints_.front().key),
-        std::get<0>(checkpoints_.back().key)}) + 1;
+    density.end = std::get<0>(edge_);
+    if (density.end == INT64_MAX || density.begin < 0) return {};
+    ++density.end;
     density.calls.assign(buckets, 0);
     auto scale = static_cast<double>(buckets) / static_cast<double>(density.end - density.begin);
     auto slot = [&](int64_t time)
@@ -1260,17 +1252,22 @@ TraceView::Density TraceView::Timeline(uint32_t buckets, uint32_t budgetMillisec
         return std::min<size_t>(buckets - 1, static_cast<size_t>(std::max(0.0,
             static_cast<double>(time - density.begin) * scale)));
     };
-    for (size_t index = 0; index < checkpoints_.size(); ++index)
+    // Interpolate gaps between checkpoints, including late calls before the first retained key.
+    auto time = order_ == ViewOrder::Oldest ? density.begin : density.end;
+    uint64_t position = 0;
+    for (size_t index = 0; index <= checkpoints_.size(); ++index)
     {
-        // A thinned view spreads the calls between neighboring checkpoints over the time separating them.
-        auto time = std::get<0>(checkpoints_[index].key);
-        bool last = index + 1 == checkpoints_.size();
-        auto next = stride_ == 1 ? time : !last ? std::get<0>(checkpoints_[index + 1].key) :
+        bool last = index == checkpoints_.size();
+        auto next = !last ? std::get<0>(checkpoints_[index].key) :
             order_ == ViewOrder::Oldest ? density.end : density.begin;
-        auto calls = static_cast<double>((last ? count_ : checkpoints_[index + 1].index) - checkpoints_[index].index);
-        auto low = slot(std::min(time, next)), high = slot(std::max(time, next));
+        auto end = last ? count_ : checkpoints_[index].index;
+        auto calls = static_cast<double>(end - position);
+        auto low = slot(time), high = stride_ == 1 ? low : slot(next);
+        if (low > high) std::swap(low, high);
         for (auto bucket = low; bucket <= high; ++bucket)
             density.calls[bucket] += calls / static_cast<double>(high - low + 1);
+        time = next;
+        position = end;
     }
     if (!complete_) return density;
 

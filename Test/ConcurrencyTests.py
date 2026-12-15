@@ -3,6 +3,7 @@ sys.dont_write_bytecode = True
 
 import argparse
 import ctypes
+import struct
 import tempfile
 import time
 from pathlib import Path
@@ -103,7 +104,7 @@ def snapshots(collector_path, target):
                     f'flags,arguments) VALUES(1,?,1,{api["id"]},?,?,0,0,0,?,0,0,zeroblob(40))')
 
                 # An overlapped submission can return before its completion, with or without other new calls.
-                writer.execute('UPDATE session SET frequency=10000000')
+                writer.execute('UPDATE session SET frequency=10000000,start_clock=0')
                 writer.execute(insert, (1, 10, None, None))
                 writer.commit()
                 running, _ = collector.view(str(database))
@@ -115,18 +116,26 @@ def snapshots(collector_path, target):
                 collector.call('mark', view=running['view'], filters=['tid:x'], expected=False)
                 assert collector.rows(running)[0]['marks'] == 0
 
-                writer.execute('UPDATE calls SET ended=12,result=0,error=997,flags=8 WHERE id=1')
+                writer.execute('UPDATE calls SET ended=12,result=0,error=997,flags=8,output=? WHERE id=1',
+                    (struct.pack('<4IQ', 3, 2, 4, 0, 4),))
                 writer.commit()
+                collector.call('mark', view=running['view'], filters=['error:997', 'duration>0us'])
+                assert collector.rows(running)[0]['marks'] == 0
                 running.update(collector.call('view', view=running['view'], extend=False))
-                assert collector.rows(running)[0]['state'] == 'Async pending', running
+                submission = collector.rows(running)[0]
+                assert submission['state'] == 'Async pending' and submission['marks'] == 3, submission
+                assert '<pending>' in submission['summary'], submission
                 writer.execute(insert, (2, 20, 22, 1))
                 writer.commit()
                 waiting.update(collector.call('view', view=waiting['view']))
                 assert [row['id'] for row in collector.rows(waiting)] == [1], waiting
-                writer.execute('UPDATE calls SET flags=1<<18 WHERE id=1')
+                writer.execute('UPDATE calls SET flags=1<<18,output=? WHERE id=1',
+                    (struct.pack('<4IQI', 3, 2, 0, 4, 4, 76),))
                 writer.commit()
+                assert collector.rows(running)[0] == submission
                 waiting.update(collector.call('view', view=waiting['view']))
-                assert [row['state'] for row in collector.rows(waiting)] == ['Completed'], waiting
+                completed = collector.rows(waiting)[0]
+                assert completed['state'] == 'Completed' and '0x4C' in completed['summary'], completed
                 collector.call('release', view=running['view'])
                 collector.call('release', view=waiting['view'])
 
@@ -135,10 +144,31 @@ def snapshots(collector_path, target):
                 writer.execute('UPDATE calls SET adjusted_duration=ended-started')
                 writer.commit()
                 for term, expected in [('duration<0.25us adjusted<0.25us', [1]),
-                                       ('duration<0.0041ms', [1]), ('adjusted>0.0000002s', [2])]:
+                                       ('duration<0.0041ms', [1]), ('adjusted>0.0000002s', [2]),
+                                       ('after:1.01us', [2]), ('before:0.00199ms', [1]),
+                                       ('after:0.000001 before:1us', [1])]:
                     state, rows = collector.view(str(database), filter=term)
                     assert [row['id'] for row in rows] == expected, (term, rows)
                     collector.call('release', view=state['view'])
+
+                # A later process can reuse a thread ID and match filters or highlights set before it joined.
+                by_thread, _ = collector.view(str(database), filter='tid:1')
+                by_process, _ = collector.view(str(database), filter='pid:999999')
+                collector.call('mark', view=by_thread['view'], filters=['pid:999999'])
+                writer.execute('INSERT INTO targets(id,pid,pointer_size) VALUES(2,999999,8)')
+                writer.execute('INSERT INTO threads VALUES(2,1)')
+                writer.execute('INSERT INTO calls(target,id,tid,api,started,ended,flags,arguments) '
+                    'VALUES(2,1,1,?,30,32,0,zeroblob(40))', (api['id'],))
+                writer.commit()
+                for state, targets in [(by_thread, [2, 1, 1]), (by_process, [2])]:
+                    state.update(collector.call('view', view=state['view']))
+                    rows = collector.rows(state)
+                    assert [row['target'] for row in rows] == targets, rows
+                    if state is by_thread:
+                        assert [row['marks'] for row in rows] == [1, 0, 0], rows
+                    collector.call('release', view=state['view'])
+                writer.execute('DELETE FROM threads WHERE target=2')
+                writer.execute('DELETE FROM targets WHERE id=2')
                 writer.execute('DELETE FROM calls')
 
                 writer.executemany(insert, ((number, number * 10, None if number % 256 == 0 else number * 10 + 2, 0)
@@ -147,12 +177,18 @@ def snapshots(collector_path, target):
                 writer.execute('UPDATE calls SET tid=2 WHERE id IN (1,256)')
                 writer.execute('UPDATE session SET total_calls=?', (count,))
                 writer.commit()
+                failed, _ = collector.view(str(database), failuresOnly=True)
                 views = {}
                 for order in ('oldest', 'newest'):
                     for filter in ('', 'result:0'):
-                        state = collector.call('view', database=str(database), order=order, filter=filter, budget=1000)
+                        state = collector.call('view', database=str(database), order=order, filter=filter, budget=2)
                         while not state['complete']:
-                            state = collector.call('view', view=state['view'], budget=1000)
+                            # A slice can finish between sparse checkpoints. Its last listed row is navigable.
+                            if state['count'] > 65536:
+                                last = state['count'] if order == 'oldest' else count - state['count'] + 1
+                                located = collector.call('locate', view=state['view'], target=1, callId=last)
+                                assert located['index'] == state['count'] - 1, (order, filter, state, located)
+                            state = collector.call('view', view=state['view'], includeMetadata=False, budget=2)
                         assert state['count'] == count
                         views[order, filter] = state
                 ranked = collector.call('view', database=str(database), order='slowest', budget=1000)
@@ -176,6 +212,12 @@ def snapshots(collector_path, target):
                 writer.execute(insert, (count + 2, (count + 2) * 10, (count + 2) * 10 + 2, 0))
                 writer.execute('UPDATE session SET total_calls=?', (count + 2,))
                 writer.commit()
+
+                # Failure membership, predecessor times and timeline bounds belong to the published revision.
+                assert collector.call('locate', view=failed['view'], target=1, callId=256)['index'] == 0
+                collector.call('release', view=failed['view'])
+                oldest = views['oldest', '']['view']
+                assert collector.call('rows', view=oldest, index=0, limit=1)['calls'][0]['deltaUs'] == 0
 
                 # Sparse summaries use the published membership and preserve pending returns and failure flags.
                 for order, state in sparse.items():
@@ -213,7 +255,7 @@ def snapshots(collector_path, target):
                     assert sum(item['calls'] for item in summary['items']) == count
                     assert sum(item['failed'] for item in summary['items']) == 1
                     density = collector.call('timeline', view=state['view'], revision=state['revision'], buckets=20)
-                    assert sum(density['failures']) == 1, (order, filter, density)
+                    assert density['begin'] == 10 and sum(density['failures']) == 1, (order, filter, density)
                     old_revision = state['revision']
                     state.update(collector.call('view', view=state['view']))
                     assert state['revision'] > old_revision
@@ -223,6 +265,8 @@ def snapshots(collector_path, target):
                     if order == 'newest':
                         expected.reverse()
                     assert state['count'] == len(expected), (order, filter, state)
+                    density = collector.call('timeline', view=state['view'], buckets=20)
+                    assert round(sum(density['calls'])) == len(expected), (order, filter, density)
                     for index in (0, 254, 255, 256, 32767, len(expected) - 2):
                         rows = collector.call('rows', view=state['view'], revision=state['revision'],
                             index=index, limit=2)['calls']

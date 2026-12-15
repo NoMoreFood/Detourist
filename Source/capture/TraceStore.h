@@ -21,6 +21,7 @@ namespace Detourist
 {
 constexpr int TraceApplicationId = 0x44545252;
 constexpr int TraceSchemaVersion = 13;
+constexpr size_t SummaryPayloadBytes = 768;
 // Query work carries its cancellation and deadline across every SQLite connection on its worker.
 struct QueryWork
 {
@@ -365,8 +366,8 @@ void ResolveCaller(const std::vector<ModuleRow>& modules, CallRow& call);
 const ModuleRow* CallerModule(const std::vector<ModuleRow>& modules, int64_t target,
     uint64_t caller, uint64_t epoch);
 [[nodiscard]] bool HasProcessIndex(sqlite3* raw);
-std::string CallSelect(bool payload, bool summary, bool threadDelta, bool processIndexed = true,
-    const std::string& marks = "0");
+std::string CallSelect(bool payload, bool summary, bool threadDelta, bool processIndexed,
+    const std::string& marks = "0", int64_t bound = INT64_MAX);
 CallRow ReadCall(sqlite3* raw, sqlite3_stmt* calls, bool payload, TraceReadBudget& budget);
 
 enum class ViewOrder { Oldest, Newest, Slowest };
@@ -449,6 +450,9 @@ private:
         uint32_t flags = 0;
         uint32_t marks = 0;
         bool matched = false;
+        bool hasResult = false;
+        bool hasError = false;
+        std::vector<std::byte> output;
     };
     struct ApiPattern
     {
@@ -467,10 +471,12 @@ private:
         std::unordered_map<uint64_t, bool> apis;
         int32_t category = -1;
         bool unknownApi = true;
+        bool failuresOnly = false;
         bool returnDependent = false;
         std::string indexed;
         std::string residual;
         std::string where;
+        std::string Indexed(bool snapshot) const;
     };
     static void MatchApi(sqlite3_context* context, int count, sqlite3_value** values);
     static void MatchText(sqlite3_context* context, int count, sqlite3_value** values);
@@ -497,12 +503,11 @@ private:
     [[nodiscard]] bool SparseSummary() const;
     void Snapshot();
     const PendingCall* FindPending(int64_t row) const;
-    void ApplyPending(CallRow& row) const;
-    std::vector<CallRow> Fetch(const std::vector<int64_t>& identifiers, bool includeSummary);
     TracePage page_;
     SqliteConnection database_;
     ViewOrder order_ = ViewOrder::Newest;
-    uint32_t thread_ = 0;
+    bool threadDelta_ = false;
+    std::string threadOwnerSql_;
     Filter filter_;
     std::vector<Filter> marks_;
     std::string markSql_ = "0";
@@ -522,6 +527,7 @@ private:
     uint64_t summaryRevision_ = 0;
     std::vector<Checkpoint> checkpoints_;
     std::vector<PendingCall> pending_;
+    bool pendingFailure_ = false;
     std::vector<std::pair<int64_t, int64_t>> slowest_;
     Key edge_{};
     bool hasEdge_ = false;
