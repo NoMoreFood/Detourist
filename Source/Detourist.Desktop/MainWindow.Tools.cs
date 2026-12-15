@@ -155,11 +155,12 @@ public partial class MainWindow
         return terms;
     }
 
-    // Replaces the filter terms that begin with a key, or removes them when no replacement is given.
+    // Replace a keyed value or toggle a complete term without disturbing similar module names.
     private void SetTerm(string key, string? term)
     {
-        var terms = Terms(ApiSearch.Text).Where(existing =>
-            !existing.StartsWith(key, StringComparison.OrdinalIgnoreCase)).ToList();
+        var terms = Terms(ApiSearch.Text);
+        terms.RemoveAll(existing => key.EndsWith(':') ? existing.StartsWith(key, StringComparison.OrdinalIgnoreCase) :
+            existing.Equals(key, StringComparison.OrdinalIgnoreCase));
         if (term is not null) terms.Add(term);
         ApiSearch.Text = string.Join(' ', terms);
     }
@@ -856,7 +857,8 @@ public partial class MainWindow
         menu.Items.Add(new Separator());
 
         // Navigation follows a call's nesting, its result and its place in time.
-        var seconds = (call.Started - CallItem.StartClock) * 1000000.0 / CallItem.Frequency;
+        var seconds = ((call.Started - CallItem.StartClock) / (double)CallItem.Frequency)
+            .ToString("R", CultureInfo.InvariantCulture);
         var returned = !call.IsPending && !call.EntryOnly && ulong.TryParse(call.Result.AsSpan(
             call.Result.StartsWith("0x", StringComparison.Ordinal) ? 2 : 0), NumberStyles.HexNumber,
             CultureInfo.InvariantCulture, out var result) && result != 0;
@@ -866,10 +868,8 @@ public partial class MainWindow
             tip: "List this call and every call made inside it.");
         AddMenuItem(menu, $"Follow Result: {call.Result}", () => SetTerm("value:", "value:" + call.Result), returned,
             "List the calls that received or returned this value.");
-        AddMenuItem(menu, "Show Calls From Here", () => SetTerm("after:", "after:" +
-            (Math.Floor(seconds) / 1000000).ToString("0.######", CultureInfo.InvariantCulture)));
-        AddMenuItem(menu, "Show Calls Up to Here", () => SetTerm("before:", "before:" +
-            (Math.Ceiling(seconds) / 1000000).ToString("0.######", CultureInfo.InvariantCulture)));
+        AddMenuItem(menu, "Show Calls From Here", () => SetTerm("after:", "after:" + seconds));
+        AddMenuItem(menu, "Show Calls Up to Here", () => SetTerm("before:", "before:" + seconds));
         AddMenuItem(menu, CallItem.Reference == call.Started ? "Clear Time Reference" : "Set Time Reference", () =>
         {
             CallItem.Reference = CallItem.Reference == call.Started ? 0 : call.Started;

@@ -364,7 +364,7 @@ public static partial class Program
             Action(anchor, "Show Calls From Here").RaiseEvent(click);
             await Until(() => search.Text.StartsWith("after:", StringComparison.Ordinal) &&
                 results.Text.Contains("Matching"));
-            Require(grid.Items.Count > total / 2 && grid.Items.Count <= total / 2 + 30 &&
+            Require(grid.Items.Count == all.Count(call => call.Started >= anchor.Started) &&
                 (await Rows(total / 2, 1))[0].Id == anchor.Id, "The time filter did not start at the chosen call.");
             Action(anchor, "Set Time Reference").RaiseEvent(click);
             var elapsed = grid.Columns.First(column => column.Header.ToString() == "Elapsed (s)");
@@ -375,6 +375,10 @@ public static partial class Program
                 "Clearing the time reference did not return to the capture start.");
             elapsed.Visibility = Visibility.Collapsed;
             await ClearSearch("Clearing the time filter did not restore the recorded view.");
+            Action(anchor, "Show Calls Up to Here").RaiseEvent(click);
+            await Showing(Matching(call => call.Started <= anchor.Started),
+                "The time filter included calls after the chosen call.");
+            await ClearSearch("Clearing the end time did not restore the recorded view.");
             var handle = all.First(call => call.Name == "CreateFileW" && !call.IsFailure && call.DurationUs >= 0);
             Action(handle, "Follow Result:").RaiseEvent(click);
             await Until(() => search.Text == "value:" + handle.Result && results.Text.Contains("Matching"));
@@ -390,6 +394,9 @@ public static partial class Program
                 "Callers were not attributed to recorded modules.");
             fromApp.IsChecked = true;
             await Until(() => search.Text == "from:app" && results.Text == $"{own:N0} Matching · {total:N0} Total");
+            search.Text = "from:apphost from:app";
+            fromApp.IsChecked = false;
+            Require(search.Text == "from:apphost", "The application switch removed a caller's module filter.");
             search.Text = "";
             await Until(() => fromApp.IsChecked == false);
             await Showing(all, "Clearing the caller filter did not restore the recorded view.");

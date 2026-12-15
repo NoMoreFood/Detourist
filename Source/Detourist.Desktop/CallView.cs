@@ -30,30 +30,25 @@ public sealed class CallView(CollectorClient client) : IDisposable
     {
         if (IsPinned && Id != 0) return state;
         var previous = Count;
-        var revision = Revision;
         request ??= new() { ["extend"] = extend, ["includeMetadata"] = metadata };
         if (knownThreads is int threadCount) request["knownThreads"] = threadCount;
         var next = await Send("view", request);
         if (next.Flag("stale")) return next;
         var count = (int)Math.Min(next.Number("count"), int.MaxValue);
         var keep = next.Number("changedFrom") >= previous && count >= previous;
-        Dictionary<int, JsonElement[]>? blocks = null;
-        if (last >= first && (request is not null || next.Number("revision") != revision))
+        Dictionary<int, JsonElement[]>? blocks = next.Number("revision") != Revision ? [] : null;
+        if (last >= first && blocks is not null)
         {
             // Fetch the destination viewport from this exact revision before publishing any new positions.
             var span = last - first;
             if (following) first = newest ? 0 : Math.Max(0, count - span - 1);
             else if (!keep && newest) first += count - previous;
             first = Math.Clamp(first, 0, Math.Max(0, count - 1));
-            blocks = [];
-            for (var number = first / CallList.BlockSize; count > 0 &&
-                number <= Math.Min(first + span, count - 1) / CallList.BlockSize; ++number)
+            var end = Math.Min((long)first + span, count - 1);
+            for (var number = first / CallList.BlockSize; number * (long)CallList.BlockSize <= end; ++number)
             {
-                var rows = await Send("rows", new()
-                {
-                    ["view"] = next.Number("view"), ["revision"] = next.Number("revision"),
-                    ["index"] = (long)number * CallList.BlockSize, ["limit"] = CallList.BlockSize
-                });
+                var rows = await Send("rows", new { index = number * CallList.BlockSize, limit = CallList.BlockSize },
+                    next);
                 if (rows.Flag("stale")) throw new IOException("The call view changed while loading its rows.");
                 blocks[number] = rows.Items("calls");
             }
@@ -64,7 +59,7 @@ public sealed class CallView(CollectorClient client) : IDisposable
     });
 
     public Task<JsonElement> Query(string command, object? arguments = null) =>
-        Run(() => Send(command, Fields(arguments)));
+        Run(() => Send(command, arguments));
 
     // Keep aggregation on one revision while capture and status requests continue independently.
     public Task<JsonElement> Summarize(Func<double, bool> keepGoing) => Run(async () =>
@@ -72,20 +67,21 @@ public sealed class CallView(CollectorClient client) : IDisposable
         JsonElement result;
         do
         {
-            result = await Send("summary", []);
+            result = await Send("summary");
         } while (!result.Flag("complete") && !result.Flag("stale") && keepGoing(result.Decimal("progress")));
         return result;
     });
 
     public Task Mark(string[] filters) => Run(async () =>
     {
-        try { await Send("mark", new() { ["filters"] = filters }); }
+        try { await Send("mark", new { filters }); }
         finally
         {
             // Failed mark compilation also clears marks; read the resulting revision without advancing it.
             if (!disposed)
             {
-                state = await client.Send("view", new { view = Id, advance = false }, lifetime.Token);
+                state = await client.Send("view", new { view = Id, advance = false, includeMetadata = false },
+                    lifetime.Token);
                 Published?.Invoke(new(state, true, [], 0));
             }
         }
@@ -113,21 +109,13 @@ public sealed class CallView(CollectorClient client) : IDisposable
         public void Dispose() => --owner.pins;
     }
 
-    private async Task<JsonElement> Send(string command, Dictionary<string, object> request)
+    private async Task<JsonElement> Send(string command, object? request = null, JsonElement? snapshot = null)
     {
         lifetime.Token.ThrowIfCancellationRequested();
-        if (Id != 0)
-        {
-            request.TryAdd("view", Id);
-            request.TryAdd("revision", Revision);
-        }
-        var response = await client.Send(command, request, lifetime.Token);
+        var response = await client.Send(command, request, lifetime.Token, snapshot ?? state);
         lifetime.Token.ThrowIfCancellationRequested();
         return response;
     }
-
-    private static Dictionary<string, object> Fields(object? arguments) => arguments is null ? [] :
-        JsonSerializer.Deserialize<Dictionary<string, object>>(JsonSerializer.SerializeToUtf8Bytes(arguments))!;
 
     public void Dispose()
     {

@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using System.Reflection.PortableExecutable;
 
 namespace Detourist.Desktop;
@@ -80,7 +81,7 @@ public sealed class CollectorClient : IAsyncDisposable
     }
 
     public async Task<JsonElement> Send(string command, object? arguments = null,
-        CancellationToken cancellation = default)
+        CancellationToken cancellation = default, JsonElement snapshot = default)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         void ThrowIfDisconnected()
@@ -89,14 +90,17 @@ public sealed class CollectorClient : IAsyncDisposable
         }
         ThrowIfDisconnected();
         var id = Interlocked.Increment(ref nextId);
-        var request = arguments is null ? [] :
-            JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(
-                JsonSerializer.SerializeToUtf8Bytes(arguments))!;
-        request["id"] = JsonSerializer.SerializeToElement(id);
-        request["command"] = JsonSerializer.SerializeToElement(command);
+        var request = arguments is null ? new JsonObject() : JsonSerializer.SerializeToNode(arguments)!.AsObject();
+        request["id"] = id;
+        request["command"] = command;
+        if (snapshot.ValueKind == JsonValueKind.Object)
+        {
+            request["view"] = snapshot.Number("view");
+            request["revision"] = snapshot.Number("revision");
+        }
 
         // The collector rejects oversized lines before it can read the request identifier.
-        var line = JsonSerializer.Serialize(request);
+        var line = request.ToJsonString();
         if (Encoding.UTF8.GetByteCount(line) > MaxCollectorRequestBytes)
             throw new IOException("Collector request is too large.");
         var completion = new TaskCompletionSource<JsonElement>(TaskCreationOptions.RunContinuationsAsynchronously);

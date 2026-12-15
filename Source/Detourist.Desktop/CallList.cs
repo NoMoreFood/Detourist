@@ -190,6 +190,7 @@ public sealed class CallList : IList, INotifyCollectionChanged
     private long epoch;
     public event NotifyCollectionChangedEventHandler? CollectionChanged;
     public event Action? BlockRequested;
+    public event Action<CallItem>? PinnedLoaded;
     public int Count { get; private set; }
     public bool IsFixedSize => false;
     public bool IsReadOnly => true;
@@ -234,7 +235,12 @@ public sealed class CallList : IList, INotifyCollectionChanged
                 block.Items[slot] = new() { List = this, Generation = generation, Index = number * BlockSize + slot };
             if (Pinned is { } pinned && pinned.List == this && pinned.Generation == generation &&
                 pinned.Index / BlockSize == number) block.Items[pinned.Index % BlockSize] = pinned;
-            if (blocks.Count >= RetainedBlocks) blocks.Remove(blocks.MinBy(pair => pair.Value.Used).Key);
+            if (blocks.Count >= RetainedBlocks)
+            {
+                var oldest = blocks.MinBy(pair => pair.Value.Used).Key;
+                blocks.Remove(oldest);
+                requests.Remove(oldest);
+            }
             blocks[number] = block;
             if (request) Request(number);
         }
@@ -255,16 +261,13 @@ public sealed class CallList : IList, INotifyCollectionChanged
         BlockRequested?.Invoke();
     }
 
-    // The most recently displayed block loads first; blocks that left the cache are skipped.
+    // The most recently displayed block loads first.
     public int? NextRequest()
     {
-        while (requests.Count > 0)
-        {
-            var number = requests[^1];
-            requests.RemoveAt(requests.Count - 1);
-            if (blocks.ContainsKey(number)) return number;
-        }
-        return null;
+        if (requests.Count == 0) return null;
+        var number = requests[^1];
+        requests.RemoveAt(requests.Count - 1);
+        return number;
     }
 
     public void Fill(int number, JsonElement[] calls)
@@ -291,7 +294,9 @@ public sealed class CallList : IList, INotifyCollectionChanged
                 current = block.Items[slot] = new() { List = this, Generation = generation, Index = current.Index };
                 replaced = true;
             }
+            var inspect = current == Pinned && !current.Loaded;
             current.Load(calls[slot]);
+            if (inspect) PinnedLoaded?.Invoke(current);
         }
         return replaced;
     }

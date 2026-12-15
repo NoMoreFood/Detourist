@@ -62,9 +62,18 @@ public static partial class Program
 
             using var owner = new CallView(client);
             var list = new CallList();
-            owner.Published += update => list.Resize(owner.Count, update.Keep, update.Blocks ?? []);
-            await owner.Open(new() { ["database"] = database, ["order"] = "oldest" });
+            owner.Published += update => list.Resize(owner.Count, update.Keep, update.Blocks);
+            await owner.Open(new() { ["database"] = database, ["order"] = "oldest", ["budget"] = 0 });
+
+            // Index slices can end inside a block the grid has already requested.
+            var firstNew = list.Count;
+            Require(firstNew > 0 && firstNew < CallList.BlockSize, "Expected a partial first block.");
+            list.At(0);
+            Require(list.NextRequest() == 0, "The first block was not requested.");
+            list.Fill(0, (await owner.Query("rows", new { index = 0, limit = CallList.BlockSize })).Items("calls"));
             while (!owner.Complete) await owner.Advance();
+            list.At(firstNew);
+            Require(list.NextRequest() == 0, "Newly indexed rows stayed blank in the partial block.");
             var delayed = await owner.Query("rows", new { index = 0, limit = CallList.BlockSize });
             WriteTrace(database, "INSERT INTO calls(target,id,tid,api,started,ended,parent,depth,caller,result,error," +
                 "flags,arguments,input,output) SELECT target,1501,tid,api,5,9,parent,depth,caller,result,error," +
@@ -73,6 +82,10 @@ public static partial class Program
             Require(!owner.IsCurrent(delayed), "Rows from an older revision were accepted after a late entry.");
             Require(list.Count == 1501 && list.Peek(0)?.Id == 1501 && list.Peek(1)?.Id == 1,
                 "The viewport and new count were not published together.");
+            var refreshed = false;
+            list.At(0).PropertyChanged += (_, _) => refreshed = true;
+            await owner.Advance(first: 0, last: 127);
+            Require(!refreshed, "An unchanged snapshot reloaded the visible rows.");
             var located = await owner.Query("locate", new { target = 1, callId = 1 });
             Require(owner.IsCurrent(located) && located.Number("index") == 1,
                 "Navigation did not use the published snapshot.");
@@ -91,6 +104,7 @@ public static partial class Program
             }
             await owner.Advance(first: 0, last: 127);
             Require(owner.Count == 1502, "The view did not catch up after its export released the snapshot.");
+
             var unmarked = await owner.Query("rows", new { index = 0, limit = 1 });
             await owner.Mark(["id:1501"]);
             Require(!owner.IsCurrent(unmarked), "A delayed row replaced newer highlight rules.");
@@ -207,6 +221,20 @@ public static partial class Program
                 Require(settings.RecentTraces.FirstOrDefault() == database &&
                     !settings.RecentTraces.Contains(slowDatabase),
                     "The recent trace list lost the opened file or included its canceled predecessor.");
+
+                // A selection in an unloaded block clears the old inspector until its own details arrive.
+                var grid = (DataGrid)main.FindName("CallsGrid");
+                var displayedCalls = (CallList)grid.ItemsSource;
+                var details = (TextBox)main.FindName("DetailText");
+                grid.SelectedItem = displayedCalls.At(0);
+                await Until(() => details.Text.Length > 0, "The first call did not load.");
+                var placeholder = displayedCalls.At(750);
+                Require(!placeholder.Loaded, "Expected an uncached block in the middle of the trace.");
+                grid.SelectedItem = placeholder;
+                Require(details.Text.Length == 0, "The previous call remained visible during a block read.");
+                await Until(() => placeholder.Loaded && details.Text.Length > 0 &&
+                    ((TextBlock)main.FindName("DetailContext")).Text.StartsWith($"Call {placeholder.Id} ·"),
+                    "Loading the selected block did not update the inspector.");
 
                 // Canceling or superseding an export preserves the existing destination and removes its scratch file.
                 var export = typeof(MainWindow).GetMethod("Export", members)!;
@@ -382,7 +410,6 @@ public static partial class Program
                 await Wait(mainClient, status => status.Number("calls") > 100);
                 var targets = (await mainClient.Send("page", new { database = capture, limit = 0 })).Items("targets");
                 using var target = Process.GetProcessById((int)targets[0].Number("pid"));
-                var grid = (DataGrid)main.FindName("CallsGrid");
                 deadline.Restart();
                 while (grid.Items.Count == 0)
                 {

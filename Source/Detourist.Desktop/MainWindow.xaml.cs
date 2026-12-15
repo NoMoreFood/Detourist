@@ -18,7 +18,6 @@ public partial class MainWindow : Window
     private CollectorClient? client;
     private const int RecentTargetLimit = 8;
     private const int RecentTraceLimit = 10;
-    private const int LoadWaitDelayMs = 15;
     private static readonly FilterItem allProcesses = new(0, "All Processes");
     private static readonly FilterItem allThreads = new(0, "All Threads");
     private static readonly FilterItem allCategories = new(0, "All Categories");
@@ -79,6 +78,7 @@ public partial class MainWindow : Window
         updating = false;
         CallItem.IndentNested = settings.IndentNested;
         calls.BlockRequested += () => Dispatcher.BeginInvoke(LoadBlocks, DispatcherPriority.Background);
+        calls.PinnedLoaded += InspectCall;
         calls.CollectionChanged += (_, _) =>
         {
             // A list reset discards the focused cell; return keyboard focus so arrow keys keep working.
@@ -235,7 +235,7 @@ public partial class MainWindow : Window
         FollowCheck.Visibility = live && Order != "slowest" ? Visibility.Visible : Visibility.Collapsed;
         OrderCombo.IsEnabled = database.Length > 0;
         ResetFilterButton.Visibility = Filtered ? Visibility.Visible : Visibility.Collapsed;
-        var nativeCall = selected is not null && !Protocol.IsManagedApi(selected.Api);
+        var nativeCall = selected is { Loaded: true } && !Protocol.IsManagedApi(selected.Api);
         EntryButton.IsEnabled = live && nativeCall && !busy;
         ReturnButton.IsEnabled = live && nativeCall && selected is { EntryOnly: false } && !busy;
         ReturnButton.ToolTip = selected is { EntryOnly: true } ?
@@ -623,7 +623,7 @@ public partial class MainWindow : Window
         ++opening;
         try
         {
-            var state = await owner.Open(ViewRequest());
+            await owner.Open(ViewRequest());
             if (generation != viewGeneration || closing)
             {
                 owner.Dispose();
@@ -635,7 +635,7 @@ public partial class MainWindow : Window
             // Indexing continues in short slices so the first rows and other requests are served meanwhile.
             while (!viewComplete)
             {
-                state = await owner.Advance(metadata: false);
+                await owner.Advance(metadata: false);
                 if (generation != viewGeneration || closing) return;
             }
             await Reselect(generation);
@@ -816,7 +816,7 @@ public partial class MainWindow : Window
                 {
                     rows = await owner.Query("rows", new
                     {
-                        view, index = (long)number * CallList.BlockSize, limit = CallList.BlockSize
+                        index = number * CallList.BlockSize, limit = CallList.BlockSize
                     });
                 }
                 catch (Exception error)
@@ -845,7 +845,7 @@ public partial class MainWindow : Window
     private async Task Reselect(long generation)
     {
         // Keep the inspected call selected and in view when it is still part of the list.
-        if (selected is not { } call || activeView is not { Id: not 0 } owner) return;
+        if (selected is not { Loaded: true } call || activeView is not { Id: not 0 } owner) return;
         var result = await owner.Query("locate", new { target = call.Target, callId = call.Id });
         if (generation != viewGeneration || selected != call || !owner.IsCurrent(result)) return;
         var index = (int)result.Number("index", -1);
@@ -1022,16 +1022,28 @@ public partial class MainWindow : Window
 
     private void CallsScrolled(object sender, MouseWheelEventArgs e) => PauseFollowing();
 
-    private async void CallSelected(object sender, SelectionChangedEventArgs e)
+    private void CallSelected(object sender, SelectionChangedEventArgs e)
     {
         if (updating || CallsGrid.SelectedItem is not CallItem call || client is null) return;
         calls.Pinned = selected = call;
         PauseFollowing();
-        while (!call.Loaded && selected == call) await Task.Delay(LoadWaitDelayMs);
-        if (selected != call) return;
+        if (call.Loaded) InspectCall(call);
+        else
+        {
+            // A placeholder has no identity or applicable actions until its block arrives.
+            ClearDetails();
+            DetailSummary.Text = "Loading Call Details…";
+            UpdateActions();
+        }
+    }
+
+    private async void InspectCall(CallItem call)
+    {
+        if (selected != call || closing) return;
         DetailTitle.Text = call.Name;
         DetailSubtitle.Text = $"{call.CategoryLabel} · {call.Module} · PID {call.Pid} · TID {call.Tid}";
         DetailContext.Text = $"Call {call.Id}";
+        DetailContext.ToolTip = null;
         DetailSignature.Text = "";
         DetailSummary.Text = "Loading Call Details…";
         DetailText.Text = "Loading Captured Parameters…";
@@ -1358,7 +1370,7 @@ public partial class MainWindow : Window
 
     private async Task SetBreakpoint(CallItem call, bool leaving)
     {
-        if (!live || busy || client is null || Protocol.IsManagedApi(call.Api) ||
+        if (!live || busy || client is null || !call.Loaded || Protocol.IsManagedApi(call.Api) ||
             leaving && call.EntryOnly) return;
         if (leaving) exitApi = call.Api;
         else entryApi = call.Api;
