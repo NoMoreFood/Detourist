@@ -18,8 +18,15 @@ if ($taskStage -ne $taskExpectedStage) { throw 'The package stage must be the Bu
 # Resolve the Visual Studio 2026 toolchain before configuring either architecture.
 $taskVswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
 if (-not (Test-Path -LiteralPath $taskVswhere)) { throw 'Visual Studio Installer is required.' }
-$taskVs = & $taskVswhere -latest -version '[18.0,19.0)' -products * `
-    -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+$taskVsQuery = @('-latest', '-version', '[18.0,19.0)', '-products', '*',
+    '-requires', 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64')
+$taskVs = & $taskVswhere @taskVsQuery -property installationPath
+if (-not $LASTEXITCODE -and -not $taskVs)
+{
+    # A pending reboot can hide an installed toolchain from the default query.
+    $taskVs = (& $taskVswhere @taskVsQuery -all -format json | ConvertFrom-Json) |
+        Where-Object isRebootRequired | Select-Object -ExpandProperty installationPath
+}
 if ($LASTEXITCODE -or -not $taskVs) { throw 'Visual Studio 2026 with C++ desktop tools is required.' }
 $taskCmake = Join-Path $taskVs 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
 $taskCtest = Join-Path (Split-Path -Parent $taskCmake) 'ctest.exe'
