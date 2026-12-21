@@ -20,6 +20,7 @@ constexpr size_t MaxCachedEntryBytes = 8 * 1024 * 1024;
 constexpr size_t MaxCachedEntries = 4096;
 constexpr size_t MaxPendingTransactionOps = 16384;
 constexpr size_t MaxReusableEntryBytes = 256 * 1024;
+constexpr size_t MaxSharedInputBytes = 4096;
 constexpr uint32_t AsyncLeaveClearMask = Failed | AsyncPending | AsyncCompleted | AsyncCancelled;
 constexpr uint32_t AsyncLeaveKeepMask = Failed | AsyncCompleted | AsyncCancelled;
 
@@ -235,6 +236,8 @@ TraceStore::TraceStore(const std::wstring& path)
         // Grow the trace to each checkpoint's final extent before copying its pages on Windows.
         int pageBytes = 8192;
         SqlCheck(sqlite3_file_control(database_, "main", SQLITE_FCNTL_CHUNK_SIZE, &pageBytes), database_);
+
+        // Leave input_parts untyped so SQLite preserves integer snapshot IDs and JSON block ranges.
         auto schema = "PRAGMA page_size=" + std::to_string(pageBytes) +
             "; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-65536; PRAGMA temp_store=MEMORY;"
             "PRAGMA application_id=" + std::to_string(TraceApplicationId) +
@@ -254,7 +257,7 @@ TraceStore::TraceStore(const std::wstring& path)
             " started INTEGER,"
             " ended INTEGER, parent INTEGER, depth INTEGER, caller INTEGER, arguments BLOB, result INTEGER,"
             " error INTEGER, flags INTEGER, input BLOB, output BLOB, module_epoch INTEGER NOT NULL DEFAULT 0,"
-            " adjusted_duration INTEGER, output_length INTEGER, input_parts TEXT,"
+            " adjusted_duration INTEGER, output_length INTEGER, input_parts,"
             " PRIMARY KEY(target,id));"
             "CREATE TABLE input_blocks(id INTEGER PRIMARY KEY,data BLOB NOT NULL);"
             "CREATE INDEX calls_time ON call_records(started,target,id,api);"
@@ -280,8 +283,9 @@ TraceStore::TraceStore(const std::wstring& path)
         Execute(std::format(R"sql(
             CREATE VIEW call_inputs AS
             SELECT r.rowid AS rowid,r.*,
-                CASE WHEN input_parts IS NULL THEN input ELSE
-                    (SELECT CAST(group_concat(CASE
+                CASE WHEN input_parts IS NULL THEN input
+                    WHEN typeof(input_parts)='integer' THEN (SELECT data FROM input_blocks WHERE id=r.input_parts)
+                    ELSE (SELECT CAST(group_concat(CASE
                         WHEN p.atom IS NULL AND (p.value->>0)=0 THEN zeroblob(p.value->>1)
                         WHEN p.atom IS NULL AND (p.value->>0)<0 THEN substr(r.input,-(p.value->>0),p.value->>1)
                         ELSE (SELECT substr(data,1+(coalesce(p.atom,p.value->>0)-1)%{0}*{1},
@@ -358,6 +362,7 @@ TraceStore::TraceStore(const std::wstring& path)
         sqlite3_rollback_hook(database_, [](void* context)
         {
             auto& store = *static_cast<TraceStore*>(context);
+            for (auto& [recent, previous] : store.recentInputs_) recent.id = previous.id = 0;
             for (auto& group : store.inputBlocks_)
             {
                 if (!group) continue;
@@ -706,15 +711,10 @@ void TraceStore::Add(int64_t target, const RecordView& record)
     {
         if (record.inputBytes > record.payload.size())
             throw std::runtime_error("Invalid capture record.");
-        Event entryEvent = event;
-        entryEvent.kind = EventKind::Enter;
-        entryEvent.timestamp = record.entryTimestamp;
-        entryEvent.payloadBytes = record.inputBytes;
-        Event leaveEvent = event;
-        leaveEvent.kind = EventKind::Leave;
-        leaveEvent.payloadBytes = static_cast<uint32_t>(record.payload.size()) - record.inputBytes;
-        RecordView entryView{entryEvent, record.payload.first(record.inputBytes)};
-        RecordView leaveView{leaveEvent, record.payload.subspan(record.inputBytes)};
+
+        // Both snapshots share the completed event's arguments and return metadata.
+        RecordView entryView{event, record.payload.first(record.inputBytes), record.entryTimestamp};
+        RecordView leaveView{event, record.payload.subspan(record.inputBytes)};
         WriteEntry(target, entryView, &leaveView);
         ++count_;
         if (pending_ >= MaxPendingTransactionOps) Flush();
@@ -788,13 +788,18 @@ void TraceStore::RecycleEntry(Entries::iterator entry)
     }
 }
 
+void TraceStore::WriteInputBlock(sqlite3_int64 id, std::string_view data)
+{
+    SqlCheck(sqlite3_bind_int64(insertBlock_, 1, id), database_);
+    SqlCheck(sqlite3_bind_blob64(insertBlock_, 2, data.data(), data.size(), SQLITE_TRANSIENT), database_);
+    ExecuteAndReset(insertBlock_);
+}
+
 void TraceStore::FlushInputBlocks()
 {
     // Publish each immutable group before its calls become visible or a late return reads the entry.
     if (blockPage_.empty()) return;
-    SqlCheck(sqlite3_bind_int64(insertBlock_, 1, blockPageId_), database_);
-    SqlCheck(sqlite3_bind_blob64(insertBlock_, 2, blockPage_.data(), blockPage_.size(), SQLITE_TRANSIENT), database_);
-    ExecuteAndReset(insertBlock_);
+    WriteInputBlock(blockPageId_, blockPage_);
     blockPage_.clear();
     ++blockPageId_;
 }
@@ -840,6 +845,37 @@ sqlite3_int64 TraceStore::InputBlockId(const std::byte* data)
 bool TraceStore::BindInputBlocks(std::span<const std::byte> input)
 {
     if (input.size() < InputBlockBytes) return false;
+
+    // Keep two candidates per slot so alternating inputs do not continually evict each other.
+    if (input.size() <= MaxSharedInputBytes)
+    {
+        std::string_view bytes(reinterpret_cast<const char*>(input.data()), input.size());
+        auto& [recent, previous] = recentInputs_[HashSnapshotBytes(bytes) % recentInputs_.size()];
+        if (recent.bytes != bytes)
+        {
+            std::swap(recent, previous);
+            if (recent.bytes != bytes)
+            {
+                recent.bytes = bytes;
+                recent.uses = 0;
+                recent.id = 0;
+            }
+        }
+
+        // Require more exact repeats for larger snapshots before storing a complete copy for direct lookup.
+        if (recent.id || ++recent.uses > 1 + input.size() / InputBlockBytes)
+        {
+            // Negative keys keep whole snapshots separate from the nonnegative dictionary pages.
+            if (!recent.id)
+            {
+                WriteInputBlock(--snapshotId_, bytes);
+                recent.id = snapshotId_;
+            }
+            SqlCheck(sqlite3_bind_zeroblob(enter_, 18, 0), database_);
+            SqlCheck(sqlite3_bind_int64(enter_, 19, recent.id), database_);
+            return true;
+        }
+    }
 
     // A negative range selects literal bytes. Zero fills a range, and a positive ID selects a dictionary block.
     inputParts_ = "[";
@@ -905,7 +941,7 @@ void TraceStore::WriteEntry(int64_t target, const RecordView& entry, const Recor
     sqlite3_bind_int64(statement, 2, event.callId);
     sqlite3_bind_int64(statement, 3, event.threadId);
     sqlite3_bind_int(statement, 4, static_cast<int>(event.api));
-    sqlite3_bind_int64(statement, 5, event.timestamp);
+    sqlite3_bind_int64(statement, 5, event.kind == EventKind::Completed ? entry.entryTimestamp : event.timestamp);
     sqlite3_bind_int64(statement, 6, event.parentId);
     sqlite3_bind_int(statement, 7, event.depth);
     sqlite3_bind_int64(statement, 8, event.caller);

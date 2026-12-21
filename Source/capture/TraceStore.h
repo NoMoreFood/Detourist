@@ -258,6 +258,7 @@ private:
     void WriteEntry(int64_t target, const RecordView& entry, const RecordView* leaving = nullptr);
     [[nodiscard]] bool BindInputBlocks(std::span<const std::byte> input);
     sqlite3_int64 InputBlockId(const std::byte* data);
+    void WriteInputBlock(sqlite3_int64 id, std::string_view data);
     void FlushInputBlocks();
     sqlite3* database_ = nullptr;
     sqlite3* checkpointDatabase_ = nullptr;
@@ -286,8 +287,15 @@ private:
     };
     using InputBlockGroup = std::array<InputBlock, 32>;
     std::vector<std::unique_ptr<InputBlockGroup>> inputBlocks_;
+    struct RecentInput
+    {
+        std::string bytes;
+        size_t uses = 0;
+        sqlite3_int64 id = 0;
+    };
+    std::array<std::pair<RecentInput, RecentInput>, 61> recentInputs_;
     std::string inputParts_, inputLiterals_, blockPage_;
-    sqlite3_int64 blockPageId_ = 0;
+    sqlite3_int64 blockPageId_ = 0, snapshotId_ = 0;
     uint32_t pending_ = 0;
     uint64_t count_ = 0;
     size_t cachedBytes_ = 0;

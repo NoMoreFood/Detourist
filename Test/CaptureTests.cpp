@@ -1261,6 +1261,19 @@ void ReturnBufferReuse(const std::wstring& output)
     auto amended = pages;
     amended.back() = std::byte{0xf1};
     record(10, pages, false, true, amended);
+
+    // Share a frequent input across completed calls, a late return and an asynchronous completion.
+    auto repeated = EnterRecord(Api::ReadFile, 1).event;
+    repeated.kind = EventKind::Completed;
+    auto paired = input;
+    paired.insert(paired.end(), input.begin(), input.end());
+    for (uint64_t id = 11; id <= 42; ++id)
+    {
+        repeated.callId = id;
+        store.Add(target, {repeated, paired, repeated.timestamp - 100, static_cast<uint32_t>(input.size())});
+    }
+    record(43, alias, true);
+    record(44, alias, false, true);
     store.Finish();
 
     // Inspect physical storage and search return-only data through the public trace view.
@@ -1286,6 +1299,10 @@ void ReturnBufferReuse(const std::wstring& output)
         " FROM call_records WHERE id=9");
     Require(grouped.Next() && sqlite3_column_int(grouped.value, 0) < static_cast<int>(pages.size() / 2) &&
         sqlite3_column_int(grouped.value, 1) > 1, "The repeated multi-page snapshot did not reuse its blocks.");
+    Statement shared(db.get(), "SELECT count(*),count(DISTINCT input_parts) FROM call_records"
+        " WHERE id BETWEEN 42 AND 44 AND typeof(input_parts)='integer'");
+    Require(shared.Next() && sqlite3_column_int(shared.value, 0) == 3 && sqlite3_column_int(shared.value, 1) == 1,
+        "Frequent inputs did not share one snapshot across return paths.");
     Statement(db.get(), "UPDATE calls SET input=x'01' WHERE id=3").Exec();
     Query edited{.target = target, .callId = 3, .includePayload = true};
     auto rows = TraceStore::ReadPage(path, edited).calls;
@@ -1296,6 +1313,14 @@ void ReturnBufferReuse(const std::wstring& output)
     rows = TraceStore::ReadPage(path, edited).calls;
     Require(rows.size() == 1 && rows[0].input == input && rows[0].output == mixed,
         "Deleting earlier calls invalidated a shared block.");
+
+    Statement(db.get(), "UPDATE calls SET input=x'02' WHERE id=43").Exec();
+    Statement(db.get(), "DELETE FROM calls WHERE id=44").Exec();
+    edited.callId = 42;
+    rows = TraceStore::ReadPage(path, edited).calls;
+    Require(rows.size() == 1 && rows[0].timestamp == repeated.timestamp - 100 && rows[0].duration == 100 &&
+        rows[0].input == input && rows[0].output == input,
+        "Editing neighboring calls changed a completed call's timing or shared snapshots.");
 }
 
 void CheckpointWithReader(const std::wstring& output)
