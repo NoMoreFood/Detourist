@@ -1074,6 +1074,11 @@ void CompleteViewCursor(const std::wstring& output)
     std::sort(identities.begin(), identities.end());
     Require(identities.size() == 2404 && std::adjacent_find(identities.begin(), identities.end()) == identities.end(),
         "Complete view omitted or duplicated calls, or admitted calls after its snapshot.");
+
+    // Retiring one process must leave the other process's unfinished calls visible.
+    store.TargetState(first, L"Exited", true);
+    Require(!store.HasUnfinishedCalls(first) && store.HasUnfinishedCalls(second),
+        "Process exit changed the wrong set of unfinished calls.");
 }
 
 void StorageFailures(const std::wstring& output)

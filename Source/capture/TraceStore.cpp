@@ -454,7 +454,7 @@ bool TraceStore::HasUnfinishedCalls(int64_t target)
 {
     // Transport references also cover filtered observers; only recorded returns determine call completeness.
     Flush();
-    auto sql = "SELECT 1 FROM calls WHERE target=? AND ended IS NULL AND (flags & " +
+    auto sql = "SELECT 1 FROM call_records INDEXED BY calls_pending WHERE target=? AND ended IS NULL AND (flags & " +
         std::to_string(Continuation) + ")=0 LIMIT 1";
     Statement statement(database_, sql.c_str());
     statement.Bind(target);
@@ -530,7 +530,7 @@ void TraceStore::TargetState(int64_t target, const std::wstring& state, bool exi
     {
         Flush();
         Begin();
-        auto sql = "UPDATE call_records SET flags=flags|" + std::to_string(Continuation) +
+        auto sql = "UPDATE call_records INDEXED BY calls_pending SET flags=flags|" + std::to_string(Continuation) +
             " WHERE target=? AND ended IS NULL AND (flags & " + std::to_string(Continuation) + ")=0";
         Statement interrupted(database_, sql.c_str());
         interrupted.Exec(target);
