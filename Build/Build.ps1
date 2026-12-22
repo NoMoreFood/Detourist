@@ -1,7 +1,7 @@
 param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release',
     [ValidateRange(1, 32)][int]$BuildJobs = 1,
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.1.1',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version = '1.2.0',
     [string]$StageDirectory = (Join-Path $PSScriptRoot 'PackageStage'),
     [switch]$Test,
     [switch]$Sign,
